@@ -211,7 +211,12 @@ fn build_with(
     let reader = UnitReader::new(repo, 0);
     replay(&reader, &cat, &mut report)?;
     report.steps.replay_ms = lap(&mut mark);
-    media(&reader, &cat, worker_count(opts.workers))?;
+    media(
+        &reader,
+        &cat,
+        worker_count(opts.workers),
+        &scanned.head_dims,
+    )?;
     report.steps.media_ms = lap(&mut mark);
     mark_damage(&cat, &mut report)?;
     report.steps.damage_ms = lap(&mut mark);
@@ -754,11 +759,25 @@ struct MediaJob {
 }
 
 /// Step 3: a `media` row for each image whose leading bytes are present,
-/// measured exactly as ingest measures it. The catalog is read and written
-/// on this thread; the units are read and measured on `workers` threads.
-fn media(reader: &UnitReader, cat: &Catalog, workers: usize) -> Result<()> {
-    let jobs = media_jobs(cat)?;
-    let measured = measure(reader, &jobs, workers)?;
+/// measured exactly as ingest measures it. An image whose first `SNIFF_LEN`
+/// bytes lie in one unit takes what the scan measured in that unit
+/// (`head_dims`); the rest are read and measured on `workers` threads. The
+/// catalog is read and written on this thread.
+fn media(
+    reader: &UnitReader,
+    cat: &Catalog,
+    workers: usize,
+    head_dims: &HashMap<Hash32, (u32, u32)>,
+) -> Result<()> {
+    let (one, several): (Vec<MediaJob>, Vec<MediaJob>) = media_jobs(cat)?
+        .into_iter()
+        .partition(|job| job.units.len() == 1);
+    let mut measured = measure(reader, &several, workers)?;
+    measured.extend(one.iter().filter_map(|job| {
+        let &(w, h) = head_dims.get(&job.units[0].hash)?;
+        Some((job.content, w, h))
+    }));
+    measured.sort_unstable_by_key(|(content, _, _)| *content);
     let conn = &cat.conn;
     conn.execute_batch("BEGIN")?;
     let r = (|| {
@@ -835,8 +854,8 @@ fn head_units(cat: &Catalog, content: &Hash32, unit_count: i64) -> Result<Option
     Ok(Some(units))
 }
 
-/// `(content, width, height)` of each job `image_dims` can measure, in
-/// content order. Stops at the first read error, which it returns.
+/// `(content, width, height)` of each job `image_dims` can measure, in no
+/// particular order. Stops at the first read error, which it returns.
 fn measure(
     reader: &UnitReader,
     jobs: &[MediaJob],
@@ -879,7 +898,6 @@ fn measure(
     for r in per_worker {
         all.extend(r?);
     }
-    all.sort_unstable_by_key(|(content, _, _)| *content);
     Ok(all)
 }
 

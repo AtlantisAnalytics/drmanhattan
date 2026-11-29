@@ -1473,3 +1473,41 @@ fn damaged_footer_does_not_hide_a_lost_last_record() {
     let r = &report.unaccounted[0];
     assert_eq!((r.pack_id, r.start, r.end), (id, offset, len));
 }
+
+/// With binary chunks of at most 1 KiB, an image's first `SNIFF_LEN` bytes
+/// span several units: recover reads them back to measure it, and gets the
+/// row ingest wrote.
+#[test]
+fn image_whose_head_spans_units_is_measured() {
+    for workers in [1, 8] {
+        let (_tmp, repo, src) = setup();
+        let mut cfg = Config::default();
+        cfg.chunking.binary.min = 64;
+        cfg.chunking.binary.avg = 256;
+        cfg.chunking.binary.max = 1024;
+        cfg.save(&repo.root.join("wmk.toml")).unwrap();
+        let repo = Repo::open(&repo.root).unwrap();
+        let mut big = jpeg(640, 480);
+        big.extend_from_slice(&random(97, 20_000));
+        TreeBuilder::new(&src)
+            .file(b"big.jpg", &big)
+            .file(b"pic.png", &png(3, 7));
+        ingest(&repo, &src);
+        let orig = repo.catalog_path();
+        let units: i64 = rusqlite::Connection::open(&orig)
+            .unwrap()
+            .query_row(
+                "SELECT unit_count FROM content WHERE format = 'jpeg'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(units > 8, "{units} units");
+
+        let (dest, report) = build_with(&repo, "dest", workers);
+        assert!(report.intact(), "{report:#?}");
+        let media = "SELECT content_hash, width, height FROM media";
+        assert_eq!(table_rows(&orig, media).len(), 2, "jpeg and png measured");
+        assert_eq!(table_rows(&dest, media), table_rows(&orig, media));
+    }
+}
