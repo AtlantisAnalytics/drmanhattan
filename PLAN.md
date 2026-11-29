@@ -113,9 +113,8 @@ found 0 problems. Peak RSS stayed near 200 MB.
     damaged is not recovered (known limitation).
   - Measuring image dimensions during the scan, which already reads every
     unit, would remove media's second pass (87 s on the test repository).
-  - The new indexes reach new and recovered catalogs only; existing
-    catalogs keep theirs. Nothing slow depends on them yet, but a future
-    `purge` will.
+  - Done 2026-11-28: opening a catalog read-write now adds any index an
+    older catalog lacks, so existing catalogs get the 0.3.0 indexes too.
 - **Investigations:** see the code follow-ups below (`verify` header pass,
   `verify` CPU use, new-data ingest throughput).
 - The test repository is kept for further tests.

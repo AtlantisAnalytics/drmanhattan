@@ -188,7 +188,12 @@ impl Catalog {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let cat = Catalog { conn };
         match cat.user_version()? {
-            v if schema::SUPPORTED_VERSIONS.contains(&v) => {}
+            // The schema only runs on a new catalog, so one made by an older
+            // build may lack indexes added since; add them. A deferred
+            // transaction takes the write lock only if one is missing.
+            v if schema::SUPPORTED_VERSIONS.contains(&v) => cat
+                .conn
+                .execute_batch(&format!("BEGIN;{}COMMIT;", schema::INDEX_SQL))?,
             0 => {
                 let tables: i64 = cat.conn.query_row(
                     "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
@@ -638,6 +643,70 @@ mod tests {
         // An empty -wal is nothing to lose: the file is a new catalog.
         std::fs::write(&wal, b"").unwrap();
         Catalog::open(&path).unwrap();
+    }
+
+    fn index_names(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// Catalogs made before 0.3.0 lack the indexes 0.3.0 added; the schema
+    /// only runs on a new catalog, so `open` adds the missing ones. The
+    /// catalog keeps its version: the indexes change no format.
+    #[test]
+    fn open_adds_missing_indexes_to_an_existing_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("catalog.sqlite");
+        let expected = index_names(&Catalog::open(&path).unwrap().conn);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX entry_parent; DROP INDEX screen_hit_snapshot; \
+                 DROP INDEX screen_hit_entry; PRAGMA user_version = 1;",
+            )
+            .unwrap();
+            assert_eq!(index_names(&conn).len(), expected.len() - 3);
+        }
+        let cat = Catalog::open(&path).unwrap();
+        assert_eq!(index_names(&cat.conn), expected);
+        assert_eq!(cat.user_version().unwrap(), 1);
+    }
+
+    /// With every index present, `open` writes nothing, so it does not wait
+    /// for another connection's write transaction.
+    #[test]
+    fn open_with_every_index_present_takes_no_write_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("catalog.sqlite");
+        drop(Catalog::open(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = std::time::Instant::now();
+        Catalog::open(&path).unwrap();
+        assert!(start.elapsed() < BUSY_TIMEOUT / 2, "{:?}", start.elapsed());
+        writer.execute_batch("COMMIT").unwrap();
+    }
+
+    /// `open_readonly` never adds indexes: it must not write.
+    #[test]
+    fn open_readonly_leaves_missing_indexes_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("catalog.sqlite");
+        let all = index_names(&Catalog::open(&path).unwrap().conn).len();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX entry_parent")
+            .unwrap();
+        let cat = Catalog::open_readonly(&path).unwrap();
+        assert_eq!(index_names(&cat.conn).len(), all - 1);
     }
 
     #[test]

@@ -6,7 +6,30 @@ pub const USER_VERSION: i64 = 2;
 /// Versions this build opens; an existing catalog keeps its version.
 pub const SUPPORTED_VERSIONS: [i64; 2] = [1, 2];
 
-pub const SCHEMA_SQL: &str = "
+/// The catalog's indexes, kept apart from the tables so that
+/// `Catalog::open` can add any that an older catalog lacks. Every statement
+/// is `IF NOT EXISTS`.
+macro_rules! index_sql {
+    () => {
+        "
+CREATE INDEX IF NOT EXISTS entry_snapshot_parent ON entry(snapshot_id, parent_id);
+CREATE INDEX IF NOT EXISTS entry_parent ON entry(parent_id);
+CREATE INDEX IF NOT EXISTS entry_content_hash ON entry(content_hash);
+CREATE INDEX IF NOT EXISTS screen_hit_snapshot ON screen_hit(snapshot_id);
+CREATE INDEX IF NOT EXISTS screen_hit_entry ON screen_hit(entry_id);
+CREATE INDEX IF NOT EXISTS content_unit_unit_hash ON content_unit(unit_hash);
+CREATE INDEX IF NOT EXISTS unit_pack_offset ON unit(pack_id, pack_offset);
+CREATE INDEX IF NOT EXISTS label_scheme_value ON label(scheme, value);
+CREATE INDEX IF NOT EXISTS media_phash ON media(phash);
+"
+    };
+}
+
+/// The indexes alone; [`SCHEMA_SQL`] includes them.
+pub const INDEX_SQL: &str = index_sql!();
+
+pub const SCHEMA_SQL: &str = concat!(
+    "
 CREATE TABLE IF NOT EXISTS snapshot(
   id BLOB PRIMARY KEY,
   status TEXT NOT NULL,
@@ -125,18 +148,12 @@ CREATE TABLE IF NOT EXISTS purge_log(
   purged_at INTEGER NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS entry_snapshot_parent ON entry(snapshot_id, parent_id);
-CREATE INDEX IF NOT EXISTS entry_parent ON entry(parent_id);
-CREATE INDEX IF NOT EXISTS entry_content_hash ON entry(content_hash);
-CREATE INDEX IF NOT EXISTS screen_hit_snapshot ON screen_hit(snapshot_id);
-CREATE INDEX IF NOT EXISTS screen_hit_entry ON screen_hit(entry_id);
-CREATE INDEX IF NOT EXISTS content_unit_unit_hash ON content_unit(unit_hash);
-CREATE INDEX IF NOT EXISTS unit_pack_offset ON unit(pack_id, pack_offset);
-CREATE INDEX IF NOT EXISTS label_scheme_value ON label(scheme, value);
-CREATE INDEX IF NOT EXISTS media_phash ON media(phash);
-
+",
+    index_sql!(),
+    "
 PRAGMA user_version = 2;
-";
+"
+);
 
 #[cfg(test)]
 mod tests {
