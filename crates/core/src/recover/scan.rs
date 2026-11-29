@@ -426,11 +426,21 @@ fn scan_pack(p: &PackFile, old_size: Option<u64>, tx: &Sender<Msg>) -> Result<()
             send(tx, Msg::Unaccounted(range(a, b), index))?;
         }
     }
-    if !has_footer {
+    let tail = gaps.torn_tail.unwrap_or(s.data_end);
+    if !has_footer && tail < len && reader.footer_shaped_at(tail)? {
+        // A footer whose end is damaged, right after the last intact record:
+        // the records are all there, only the seal is gone.
+        send(
+            tx,
+            Msg::Warning(format!(
+                "pack {shown}: bytes {tail}..{len} are a damaged footer; every record \
+                 before it is intact, and the pack is recorded as unsealed"
+            )),
+        )?;
+    } else if !has_footer {
         // Bytes below the size the previous catalog recorded were committed:
         // missing or unreadable there, they are damage, not an unfinished
         // write (a truncated file included).
-        let tail = gaps.torn_tail.unwrap_or(s.data_end);
         let committed = old_size.unwrap_or(0).max(tail);
         for (a, b) in uncovered((tail, committed), &failed) {
             send(tx, Msg::Unaccounted(range(a, b), None))?;
