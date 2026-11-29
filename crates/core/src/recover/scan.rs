@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::ids::{Hash32, Id};
 use crate::model::{PackRow, UnitRow};
 use crate::pack::{coverage_gaps, pack_path, salvage, PackReader, UnitKind, RECORD_HEADER_LEN};
+use crate::sniff::{blob_dims, SNIFF_LEN};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,12 +55,17 @@ pub(super) struct Scanned {
     pub unaccounted: Vec<UnaccountedRange>,
     /// Unfinished writes ignored at the end of unsealed packs, likewise.
     pub torn_tails: Vec<TornTail>,
+    /// What `blob_dims` reads from the first `SNIFF_LEN` bytes of each
+    /// intact raw chunk, where it reads anything: an image whose head is
+    /// one unit is measured from this without reading that unit again.
+    pub head_dims: HashMap<Hash32, (u32, u32)>,
 }
 
 enum Msg {
     /// First message of a pack: a placeholder row its units can reference.
     Pack(PackRow),
-    Unit(UnitRow),
+    /// An intact unit, with what `blob_dims` reads from its head.
+    Unit(UnitRow, Option<(u32, u32)>),
     /// A candidate record whose payload does not match its hash.
     Corrupt(Hash32, UnitKind, String),
     /// Damaged bytes no candidate covers, with the unit hashes a consistent
@@ -264,6 +270,7 @@ fn write(
         lost_records: Vec::new(),
         unaccounted: Vec::new(),
         torn_tails: Vec::new(),
+        head_dims: HashMap::new(),
     };
     let mut pending = 0u64;
     conn.execute_batch("BEGIN")?;
@@ -271,7 +278,10 @@ fn write(
         for msg in rx {
             match msg {
                 Msg::Pack(row) => apply(conn, CatalogOp::UpsertPack(row))?,
-                Msg::Unit(row) => {
+                Msg::Unit(row, dims) => {
+                    if let Some(d) = dims {
+                        out.head_dims.insert(row.hash, d);
+                    }
                     apply(conn, CatalogOp::InsertUnit(row))?;
                     out.units += conn.changes();
                 }
@@ -370,7 +380,10 @@ fn scan_pack(p: &PackFile, old_size: Option<u64>, tx: &Sender<Msg>) -> Result<()
             continue;
         }
         match reader.read_unit(*offset, &h.unit_hash) {
-            Ok(_) => {
+            Ok(data) => {
+                let dims = (h.kind == UnitKind::RawChunk)
+                    .then(|| blob_dims(&data[..data.len().min(SNIFF_LEN as usize)]))
+                    .flatten();
                 let span = RECORD_HEADER_LEN as u64 + h.stored_len;
                 verified.push((*offset, span));
                 covered_end = offset + span;
@@ -383,7 +396,7 @@ fn scan_pack(p: &PackFile, old_size: Option<u64>, tx: &Sender<Msg>) -> Result<()
                     pack_id: p.id,
                     pack_offset: to_i64(*offset, "pack offset")?,
                 };
-                send(tx, Msg::Unit(row))?;
+                send(tx, Msg::Unit(row, dims))?;
             }
             Err(Error::Corrupt(why)) => {
                 failed.push((*offset, offset + RECORD_HEADER_LEN as u64 + h.stored_len));

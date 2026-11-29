@@ -248,6 +248,13 @@ pub(crate) fn image_dims(format: Format, head: &[u8]) -> Option<(u32, u32)> {
     ) {
         return None;
     }
+    blob_dims(head)
+}
+
+/// What `image_dims` reads from `head` for a measured format, whatever the
+/// format: recover measures units before it knows which contents they
+/// start.
+pub(crate) fn blob_dims(head: &[u8]) -> Option<(u32, u32)> {
     let s = imagesize::blob_size(head).ok()?;
     Some((u32::try_from(s.width).ok()?, u32::try_from(s.height).ok()?))
 }

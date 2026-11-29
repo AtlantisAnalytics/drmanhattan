@@ -78,6 +78,7 @@ alone, on the test server with a cold cache, one socket, default workers.
 | 0.3.0 before fixes | 59:39 | ~9.5 min | ~50 min | not timed | | |
 | index on `entry.parent_id` (#6) | 14:01 | 546 s | 28 s | 241 s | 5 s | 21 s |
 | media on worker threads (#7) | 11:37 | 555 s | 28 s | 87 s | 6 s | 21 s |
+| media measured during the scan (2026-11-28) | 10:17 | 562 s | 28 s | 1.5 s | 4 s | 21 s |
 
 Every run exited 0 with no damage. Each rebuilt catalog's `ls --json` and
 `stats --json` were byte-identical to the original's, and `verify --quick`
@@ -89,7 +90,10 @@ found 0 problems. Peak RSS stayed near 200 MB.
   scanned `entry` for children, because no index led with `parent_id`. A
   `perf` profile of the single busy thread found it; a test now checks that
   every foreign-key column leads an index.
-- Media now mostly re-reads each image's first unit in full to verify it.
+- Media used to re-read each image's first unit in full to verify it. The
+  scan, which already reads every unit, now measures image dimensions
+  too, so media reads only images whose first 8 KiB spans several units
+  (none with the default chunk sizes).
 - The repository is now format version 2, which needs wmk 0.3.0 or later.
   The original catalog is kept beside it.
 
@@ -113,10 +117,15 @@ found 0 problems. Peak RSS stayed near 200 MB.
     told from data.
   - An intact uncompressed pack stored inside a record whose header is
     damaged is not recovered (known limitation).
-  - Measuring image dimensions during the scan, which already reads every
-    unit, would remove media's second pass (87 s on the test repository).
+  - Done 2026-11-28: the scan measures image dimensions, so media no longer
+    reads units again (87 s to 1.5 s on the test repository).
   - Done 2026-11-28: opening a catalog read-write now adds any index an
     older catalog lacks, so existing catalogs get the 0.3.0 indexes too.
+- **Image dimensions, few measured:** the test repository has 8,941 `media`
+  rows for about 117,500 contents, most of them JPEG. Ingest measures from
+  the first 8 KiB only, so JPEGs whose metadata pushes the frame header
+  past 8 KiB likely get no row. Check how many JPEGs lack one and why,
+  before anything relies on `media`.
 - **Investigations:** see the code follow-ups below (`verify` header pass,
   `verify` CPU use, new-data ingest throughput).
 - The test repository is kept for further tests.
