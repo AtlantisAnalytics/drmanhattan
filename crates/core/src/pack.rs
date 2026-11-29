@@ -521,6 +521,26 @@ impl PackReader {
         Ok((records, pos))
     }
 
+    /// Whether `[start, end of file)` is exactly as long as a footer whose
+    /// record count is the `u64` at `start`. A footer whose end (offset or
+    /// magic) is damaged keeps that shape. A record does not: its first
+    /// bytes, the record marker, read as a count no pack can hold.
+    pub fn footer_shaped_at(&self, start: u64) -> Result<bool> {
+        if start < FILE_HEADER_LEN || self.len < start || self.len - start < FOOTER_FIXED_LEN {
+            return Ok(false);
+        }
+        let mut cb = [0u8; 8];
+        self.read_exact_at(&mut cb, start)?;
+        let count = u64::from_le_bytes(cb);
+        if count > (start - FILE_HEADER_LEN) / RECORD_HEADER_LEN as u64 {
+            return Ok(false);
+        }
+        Ok(count
+            .checked_mul(40)
+            .and_then(|n| n.checked_add(FOOTER_FIXED_LEN))
+            == Some(self.len - start))
+    }
+
     /// If the file ends with a consistent end-anchored footer, return
     /// `(footer_offset, record_count)`.
     fn find_footer(&self) -> Result<Option<(u64, u64)>> {

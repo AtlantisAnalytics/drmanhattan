@@ -107,8 +107,10 @@ found 0 problems. Peak RSS stayed near 200 MB.
 - **Then:** Plan 3 (large-file streaming, ingest-time screening, provenance,
   `purge`), then Plan 4.
 - **Recover, small:**
-  - Footer-only damage on a pack the old catalog recorded as sealed still
-    exits 2, though no data is lost.
+  - Done 2026-11-28: a sealed pack whose footer offset or magic is damaged
+    is now a warning and exits 0. Damage to the footer's count field
+    still reads as lost bytes (exit 2), since the footer can then not be
+    told from data.
   - An intact uncompressed pack stored inside a record whose header is
     damaged is not recovered (known limitation).
   - Measuring image dimensions during the scan, which already reads every

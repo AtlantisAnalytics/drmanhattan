@@ -1396,3 +1396,80 @@ fn stale_recover_temp_files_are_swept() {
     recover::run(&repo, &RecoverOptions::default()).unwrap();
     no_tmp_leftovers(&repo);
 }
+
+/// The pack holding `snapshot`'s record (sealed, the record last in it),
+/// the record's offset, its footer's offset and the pack's length.
+fn record_pack(repo: &Repo, snapshot: Id) -> (Id, u64, u64, u64) {
+    let cat = catalog(repo);
+    let record = cat.snapshot(snapshot).unwrap().record_unit.unwrap();
+    let unit = cat.unit(&record).unwrap();
+    assert!(cat.pack(unit.pack_id).unwrap().sealed);
+    drop(cat);
+    let bytes = fs::read(pack_path(&repo.packs_dir(), unit.pack_id)).unwrap();
+    let len = bytes.len() as u64;
+    let footer = u64::from_le_bytes(bytes[bytes.len() - 16..bytes.len() - 8].try_into().unwrap());
+    let offset = unit.pack_offset as u64;
+    assert_eq!(
+        offset + RECORD_HEADER_LEN as u64 + unit.stored_size as u64,
+        footer
+    );
+    (unit.pack_id, offset, footer, len)
+}
+
+/// A sealed pack whose footer end (its offset or magic) is damaged has lost
+/// nothing: every record validates, and the bytes after the last one are
+/// exactly a footer's length. A warning, not damage, on every run.
+#[test]
+fn damaged_footer_of_a_sealed_pack_is_a_warning() {
+    // footer_offset is at len - 16, the magic at len - 8.
+    for back in [14, 3] {
+        let (_tmp, repo, src) = setup();
+        TreeBuilder::new(&src).file(b"f", &random(7, 40_000));
+        let s = ingest(&repo, &src);
+        let units = catalog(&repo).stats().unwrap().units;
+        let (id, _, footer, len) = record_pack(&repo, s);
+        flip(&repo, id, len - back);
+
+        for run in 1..=2 {
+            let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+            assert!(report.intact(), "back {back}, run {run}: {report:#?}");
+            assert_eq!(report.snapshots, vec![s]);
+            assert_eq!(report.units, units);
+            assert!(report.torn_tails.is_empty(), "{:?}", report.torn_tails);
+            assert!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("footer") && w.contains(&format!("{footer}..{len}"))),
+                "back {back}, run {run}: {:?}",
+                report.warnings
+            );
+            let p = catalog(&repo).pack(id).unwrap();
+            assert!(!p.sealed);
+            assert_eq!(p.size as u64, footer);
+            assert_eq!(status(&repo.catalog_path(), s), "complete");
+        }
+    }
+}
+
+/// With the last record's header broken as well, the bytes after the last
+/// intact record are no footer: the record's bytes stay unaccounted.
+#[test]
+fn damaged_footer_does_not_hide_a_lost_last_record() {
+    let (_tmp, repo, src) = setup();
+    let mut t = TreeBuilder::new(&src);
+    t.file(b"one", b"1");
+    let s1 = ingest(&repo, &src);
+    t.file(b"two", b"2");
+    let s2 = ingest(&repo, &src);
+    let (id, offset, _, len) = record_pack(&repo, s2);
+    flip(&repo, id, offset + 54);
+    flip(&repo, id, len - 3);
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(!report.intact(), "{report:#?}");
+    assert_eq!(report.snapshots, vec![s1]);
+    assert_eq!(report.unaccounted.len(), 1, "{:?}", report.unaccounted);
+    let r = &report.unaccounted[0];
+    assert_eq!((r.pack_id, r.start, r.end), (id, offset, len));
+}
