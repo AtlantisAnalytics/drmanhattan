@@ -242,6 +242,23 @@ fn export_names_clash_by_folded_form() {
     assert!(paths(&p).contains(&format!("cat-{cat_suffix}/IMG_1.JPG")));
 }
 
+/// A final capital sigma folds like a small sigma, as on APFS, not to the
+/// final form `str::to_lowercase` gives it, so these two names clash.
+#[test]
+fn export_names_clash_on_final_sigma() {
+    let mut fx = Fixture::new();
+    let f = |fx: &mut Fixture, path: &str, tag: &str| {
+        fx.ingest(&[(path.as_bytes(), &jpeg(tag))], "{class}/**", None, |_| {})
+    };
+    f(&mut fx, "cat/ΟΔΟΣ_1.jpg", "1");
+    f(&mut fx, "cat/οδοσ_1.jpg", "2");
+    let p = fx.plan(&["class=cat"], false).unwrap();
+    let h8 = Hash32::of(&jpeg("2")).to_hex()[..8].to_string();
+    let mut want = vec!["cat/ΟΔΟΣ_1.jpg".to_string(), format!("cat/{h8}-οδοσ_1.jpg")];
+    want.sort();
+    assert_eq!(paths(&p), want);
+}
+
 #[test]
 fn export_images_only_by_default() {
     let mut fx = Fixture::new();

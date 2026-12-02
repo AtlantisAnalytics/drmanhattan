@@ -119,9 +119,15 @@ pub fn is_trash(path: &[u8]) -> bool {
 }
 
 /// The form names are compared in: NFC of the lowercased name, with
-/// invalid UTF-8 replaced.
+/// invalid UTF-8 replaced. Lowercasing is per character, as APFS folds:
+/// `str::to_lowercase` would turn a word-final `Σ` into `ς`, so `ΟΔΟΣ`
+/// and `οδοσ`, one name on APFS, would not clash.
 pub fn fold(name: &[u8]) -> String {
-    String::from_utf8_lossy(name).to_lowercase().nfc().collect()
+    String::from_utf8_lossy(name)
+        .chars()
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .collect()
 }
 
 fn hex8(h: &Hash32) -> String {
@@ -504,5 +510,8 @@ mod tests {
         assert_eq!(fold("\u{e9}".as_bytes()), fold("e\u{301}".as_bytes()));
         assert_eq!(fold("E\u{301}".as_bytes()), "\u{e9}");
         assert_eq!(fold(b"a\xffb"), "a\u{fffd}b");
+        // Per character: `str::to_lowercase` would give a final sigma here.
+        assert_eq!(fold("ΟΔΟΣ_1.jpg".as_bytes()), fold("οδοσ_1.jpg".as_bytes()));
+        assert_eq!(fold("ΟΔΟΣ".as_bytes()), "οδοσ");
     }
 }
