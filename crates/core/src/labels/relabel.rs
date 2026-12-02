@@ -10,7 +10,7 @@ use crate::ids::{Hash32, Id};
 use crate::ingest::now_ns;
 use crate::ingest::record::unit;
 use crate::model::{PackRow, UnitRow};
-use crate::pack::{PackWriter, UnitKind};
+use crate::pack::{PackWriter, RecordHeader, SealedPack, UnitKind};
 use crate::repo::Repo;
 
 /// What a relabel did.
@@ -57,15 +57,12 @@ pub fn relabel(repo: &Repo, snapshot: Id, pattern: Option<&LabelPattern>) -> Res
         label_pattern: pattern.map(|p| p.to_string()),
         written_at: now_ns()?,
     };
-    let (header, payload) = unit(
-        UnitKind::LabelRecord,
-        record.encode()?,
-        repo.config.compression.level,
-    )?;
-    let pack_id = Id::new_v7();
-    let mut writer = PackWriter::create(&repo.packs_dir(), pack_id)?;
-    let offset = writer.append(&header, &payload)?;
-    let sealed = writer.seal()?;
+    let Written {
+        header,
+        offset,
+        sealed,
+    } = write_record(repo, &record)?;
+    let pack_id = sealed.id;
 
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<_> {
@@ -114,4 +111,38 @@ pub fn relabel(repo: &Repo, snapshot: Id, pattern: Option<&LabelPattern>) -> Res
             Err(e)
         }
     }
+}
+
+/// A label record written to a pack of its own.
+struct Written {
+    header: RecordHeader,
+    offset: u64,
+    sealed: SealedPack,
+}
+
+/// Write `record` as the only unit of a new pack and seal it (fsyncing the
+/// pack and its directory). Touches no catalog.
+fn write_record(repo: &Repo, record: &LabelRecord) -> Result<Written> {
+    let (header, payload) = unit(
+        UnitKind::LabelRecord,
+        record.encode()?,
+        repo.config.compression.level,
+    )?;
+    let mut writer = PackWriter::create(&repo.packs_dir(), Id::new_v7())?;
+    let offset = writer.append(&header, &payload)?;
+    let sealed = writer.seal()?;
+    Ok(Written {
+        header,
+        offset,
+        sealed,
+    })
+}
+
+/// Test seam: write `record` to a pack exactly as [`relabel`] does, without
+/// the lock or any catalog change (a record the catalog never counted, as a
+/// crash before the commit leaves). Returns the unit's hash.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn __write_record_for_test(repo: &Repo, record: LabelRecord) -> Result<Hash32> {
+    Ok(write_record(repo, &record)?.header.unit_hash)
 }

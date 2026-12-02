@@ -10,6 +10,7 @@ use drmanhattan_core::error::Error;
 use drmanhattan_core::ids::{Hash32, Id};
 use drmanhattan_core::ingest::record::record_chunks;
 use drmanhattan_core::ingest::{self, IngestOptions};
+use drmanhattan_core::labels::{self, LabelPattern, LabelRecord};
 use drmanhattan_core::manifest::{manifest_dir, ManifestOptions};
 use drmanhattan_core::pack::RECORD_HEADER_LEN;
 use drmanhattan_core::pack::{pack_path, PackReader, PackWriter, RecordHeader, UnitKind};
@@ -19,6 +20,7 @@ use drmanhattan_core::restore::{self, RestoreOptions};
 use drmanhattan_core::unitread::UnitReader;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{Rng, SeedableRng};
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -1510,4 +1512,217 @@ fn image_whose_head_spans_units_is_measured() {
         assert_eq!(table_rows(&orig, media).len(), 2, "jpeg and png measured");
         assert_eq!(table_rows(&dest, media), table_rows(&orig, media));
     }
+}
+
+// ---- labels ----
+
+fn label_tree(src: &Path) {
+    TreeBuilder::new(src)
+        .file(b"cat/a.jpg", b"aaa")
+        .file(b"cat/sub/b.jpg", b"bbb")
+        .file(b"dog/c.jpg", b"ccc")
+        .file(b"README.txt", b"readme");
+}
+
+fn ingest_labelled(repo: &Repo, src: &Path, pattern: &str) -> Id {
+    let opts = IngestOptions {
+        workers: 2,
+        labels: Some(LabelPattern::parse(pattern).unwrap()),
+        ..IngestOptions::default()
+    };
+    ingest::run(repo, src, &opts).unwrap().snapshot
+}
+
+/// `(entry_id, scheme, value)` of every `label` row, by entry and scheme.
+fn label_rows(path: &Path) -> Vec<Vec<String>> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT entry_id, scheme, value FROM label ORDER BY entry_id, scheme")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(vec![
+                format!("{:?}", r.get::<_, Vec<u8>>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ])
+        })
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+fn format_version(repo: &Repo) -> u32 {
+    Repo::open(&repo.root).unwrap().config.format_version
+}
+
+/// `(seq, unit_hash)` of the snapshot's `label_record` row.
+fn label_record_row(path: &Path, snapshot: Id) -> Option<(i64, Vec<u8>)> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT seq, unit_hash FROM label_record WHERE snapshot_id = ?1",
+            [snapshot.as_bytes().to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn record(snapshot: Id, seq: i64, pattern: Option<&str>, written_at: i64) -> LabelRecord {
+    LabelRecord {
+        snapshot_id: snapshot,
+        seq,
+        label_pattern: pattern.map(str::to_string),
+        written_at,
+    }
+}
+
+#[test]
+fn recover_keeps_ingest_labels() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    ingest_labelled(&repo, &src, "{class}/**");
+    // An unlabelled snapshot beside it stays unlabelled.
+    ingest(&repo, &src);
+    let orig = repo.catalog_path();
+    let want = label_rows(&orig);
+    assert_eq!(want.len(), 3, "{want:?}");
+    let snapshots = table_rows(&orig, "SELECT * FROM snapshot");
+    assert_eq!(format_version(&repo), 3);
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(label_rows(&repo.catalog_path()), want);
+    assert_eq!(
+        table_rows(&repo.catalog_path(), "SELECT * FROM snapshot"),
+        snapshots
+    );
+    assert!(table_rows(&repo.catalog_path(), "SELECT * FROM label_record").is_empty());
+    assert_eq!(user_version(&repo.catalog_path()), 3);
+    assert_eq!(format_version(&repo), 3);
+}
+
+#[test]
+fn recover_keeps_relabel() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let relabel = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    let orig = repo.catalog_path();
+    let want = label_rows(&orig);
+    assert_eq!(want.len(), 3, "{want:?}");
+    assert!(want.iter().all(|r| r[1] == "a"), "{want:?}");
+    let snapshots = table_rows(&orig, "SELECT * FROM snapshot");
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let rebuilt = repo.catalog_path();
+    assert_eq!(label_rows(&rebuilt), want);
+    assert_eq!(table_rows(&rebuilt, "SELECT * FROM snapshot"), snapshots);
+    assert_eq!(
+        label_record_row(&rebuilt, s),
+        Some((1, relabel.unit.0.to_vec()))
+    );
+    assert_eq!(format_version(&repo), 3);
+
+    // A relabel after recover continues the sequence.
+    let next = labels::relabel(&repo, s, None).unwrap();
+    assert_eq!(next.seq, 2);
+}
+
+#[test]
+fn recover_prefers_later_written_at_on_seq_tie() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    labels::__write_record_for_test(&repo, record(s, 1, Some("{x}/**"), 100)).unwrap();
+    let later = labels::__write_record_for_test(&repo, record(s, 1, Some("{a}/**"), 200)).unwrap();
+    assert_eq!(
+        format_version(&repo),
+        2,
+        "the seam touches no catalog or wmk.toml"
+    );
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("share seq 1")),
+        "{:?}",
+        report.warnings
+    );
+    let rows = label_rows(&repo.catalog_path());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == "a"), "{rows:?}");
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((1, later.0.to_vec()))
+    );
+    assert_eq!(user_version(&repo.catalog_path()), 3);
+    assert_eq!(format_version(&repo), 3);
+}
+
+#[test]
+fn recover_warns_on_orphan_label_record() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let orphan = Id::new_v7();
+    let unit =
+        labels::__write_record_for_test(&repo, record(orphan, 1, Some("{a}/**"), 100)).unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    assert_eq!(
+        report.warnings,
+        vec![format!(
+            "label record {unit}: snapshot {orphan} was not recovered"
+        )]
+    );
+    assert!(label_rows(&repo.catalog_path()).is_empty());
+    assert_eq!(label_record_row(&repo.catalog_path(), s), None);
+    // The rebuilt catalog still holds a label record unit.
+    assert_eq!(format_version(&repo), 3);
+}
+
+/// A record recover cannot use is a warning naming it, and the next one
+/// down applies.
+#[test]
+fn recover_skips_label_record_with_unusable_pattern() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let good = labels::__write_record_for_test(&repo, record(s, 1, Some("{a}/**"), 100)).unwrap();
+    let bad =
+        labels::__write_record_for_test(&repo, record(s, 2, Some("no-capture/**"), 200)).unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        report.warnings[0].starts_with(&format!("label record {bad}: ")),
+        "{:?}",
+        report.warnings
+    );
+    let rows = label_rows(&repo.catalog_path());
+    assert!(
+        !rows.is_empty() && rows.iter().all(|r| r[1] == "a"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((1, good.0.to_vec()))
+    );
+}
+
+#[test]
+fn recover_unlabelled_repo_stays_v2() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    ingest(&repo, &src);
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert_eq!(user_version(&repo.catalog_path()), 2);
+    assert_eq!(format_version(&repo), 2);
 }

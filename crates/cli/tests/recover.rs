@@ -111,7 +111,7 @@ fn recover_reports_time_per_step() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let steps = v["steps_ms"].as_object().expect("steps_ms object");
     let names: Vec<&str> = steps.keys().map(|k| k.as_str()).collect();
-    for step in ["scan", "replay", "media", "damage", "check"] {
+    for step in ["scan", "replay", "labels", "media", "damage", "check"] {
         assert!(names.contains(&step), "missing {step} in {names:?}");
     }
     let sum: u64 = steps.values().map(|t| t.as_u64().unwrap()).sum();
