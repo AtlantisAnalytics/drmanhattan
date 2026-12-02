@@ -711,7 +711,7 @@ pub(crate) fn to_i64(v: u64, what: &str) -> Result<i64> {
     i64::try_from(v).map_err(|_| Error::Corrupt(format!("{what} {v} exceeds i64")))
 }
 
-fn now_ns() -> Result<i64> {
+pub(crate) fn now_ns() -> Result<i64> {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| Error::Corrupt(format!("system clock before the Unix epoch: {e}")))?;

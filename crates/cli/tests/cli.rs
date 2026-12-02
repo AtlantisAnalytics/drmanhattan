@@ -374,3 +374,23 @@ fn ingest_rejects_bad_pattern() {
     let v = run_json(&repo, &["ls"]);
     assert_eq!(v.as_array().map(|a| a.len()), Some(0), "{v}");
 }
+
+#[test]
+fn label_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(&repo, &["ingest", src.to_str().unwrap()]);
+    let v = run_json(&repo, &["label", "latest", "--pattern", "{class}/**"]);
+    assert_eq!(v["seq"], 1);
+    assert_eq!(v["labelled_files"], 3);
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .args(["label", "latest"])
+        .assert()
+        .code(2);
+    let v = run_json(&repo, &["label", "latest", "--clear"]);
+    assert_eq!(v["seq"], 2);
+}

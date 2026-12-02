@@ -3,6 +3,7 @@ pub mod diff;
 pub mod find;
 pub mod ingest;
 pub mod init;
+pub mod label;
 pub mod ls;
 pub mod manifest;
 pub mod recover;

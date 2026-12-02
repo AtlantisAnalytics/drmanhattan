@@ -25,6 +25,8 @@ pub struct Cli {
 pub enum Command {
     /// Create a new repository
     Init(cmd::init::InitArgs),
+    /// Replace a snapshot's labels
+    Label(cmd::label::LabelArgs),
     /// Snapshot a directory into the repository
     Ingest(cmd::ingest::IngestArgs),
     /// Compute the manifest hash of a live directory
@@ -101,6 +103,7 @@ fn main() {
     let result = match &cli.command {
         Command::Init(args) => cmd::init::run(&cli, args).map(|()| 0),
         Command::Ingest(args) => cmd::ingest::run(&cli, args),
+        Command::Label(args) => cmd::label::run(&cli, args).map(|()| 0),
         Command::Manifest(args) => cmd::manifest::run(&cli, args).map(|()| 0),
         Command::Restore(args) => cmd::restore::run(&cli, args),
         Command::Recover(args) => cmd::recover::run(&cli, args),

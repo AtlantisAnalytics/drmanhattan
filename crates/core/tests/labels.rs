@@ -3,7 +3,7 @@ mod common;
 use common::TreeBuilder;
 use drmanhattan_core::config::Config;
 use drmanhattan_core::ingest::{self, IngestOptions, IngestReport};
-use drmanhattan_core::labels::LabelPattern;
+use drmanhattan_core::labels::{self, LabelPattern};
 use drmanhattan_core::repo::Repo;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -181,4 +181,122 @@ fn replace_labels_reports_non_utf8_paths_and_replaces_rows() {
     assert_eq!(label_rows(&repo).len(), 3);
     replace_labels(&cat, report.snapshot, None).unwrap();
     assert!(label_rows(&repo).is_empty());
+}
+
+// ---- relabel ----
+
+#[test]
+fn label_record_roundtrip() {
+    use drmanhattan_core::ids::Id;
+    use drmanhattan_core::labels::LabelRecord;
+    for pattern in [Some("{class}/**".to_string()), None] {
+        let r = LabelRecord {
+            snapshot_id: Id::new_v7(),
+            seq: 7,
+            label_pattern: pattern,
+            written_at: 1_700_000_000_000_000_000,
+        };
+        assert_eq!(LabelRecord::decode(&r.encode().unwrap()).unwrap(), r);
+    }
+    // An extra field is corruption, and so is a missing one.
+    let id = Id::new_v7();
+    let mk = |extra: bool, with_seq: bool| {
+        use ciborium::Value;
+        let mut m = vec![(
+            Value::Text("snapshot_id".into()),
+            Value::Bytes(id.as_bytes().to_vec()),
+        )];
+        if with_seq {
+            m.push((Value::Text("seq".into()), Value::Integer(1.into())));
+        }
+        m.push((Value::Text("label_pattern".into()), Value::Null));
+        m.push((Value::Text("written_at".into()), Value::Integer(5.into())));
+        if extra {
+            m.push((Value::Text("bogus".into()), Value::Integer(1.into())));
+        }
+        let mut out = Vec::new();
+        ciborium::into_writer(&Value::Map(m), &mut out).unwrap();
+        out
+    };
+    assert!(LabelRecord::decode(&mk(false, true)).is_ok());
+    assert!(LabelRecord::decode(&mk(true, true)).is_err());
+    assert!(LabelRecord::decode(&mk(false, false)).is_err());
+}
+
+fn relabel_to(
+    repo: &Repo,
+    snap: drmanhattan_core::ids::Id,
+    p: Option<&str>,
+) -> labels::RelabelReport {
+    let p = p.map(|s| LabelPattern::parse(s).unwrap());
+    labels::relabel(repo, snap, p.as_ref()).unwrap()
+}
+
+fn stored_pattern(repo: &Repo) -> Option<String> {
+    db(repo)
+        .query_row("SELECT label_pattern FROM snapshot", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn relabel_replaces_rows() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, Some("{class}/**"));
+    let a = relabel_to(&repo, r.snapshot, Some("{a}/**"));
+    assert_eq!(a.seq, 1);
+    assert_eq!(a.labelled_files, 3);
+    let rows = label_rows(&repo);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|(_, s, _)| s == "a"));
+    assert_eq!(stored_pattern(&repo).as_deref(), Some("{a}/**"));
+    let b = relabel_to(&repo, r.snapshot, Some("{a}/**"));
+    assert_eq!(b.seq, 2);
+    let (seq, unit): (i64, Vec<u8>) = db(&repo)
+        .query_row("SELECT seq, unit_hash FROM label_record", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((seq, unit), (2, b.unit.0.to_vec()));
+}
+
+#[test]
+fn relabel_clear() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, Some("{class}/**"));
+    let rep = relabel_to(&repo, r.snapshot, None);
+    assert_eq!(rep.labelled_files, 0);
+    assert!(label_rows(&repo).is_empty());
+    assert_eq!(stored_pattern(&repo), None);
+}
+
+#[test]
+fn relabel_writes_a_label_record_unit() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, None);
+    let rep = relabel_to(&repo, r.snapshot, Some("{class}/**"));
+    let kind: String = db(&repo)
+        .query_row(
+            "SELECT kind FROM unit WHERE hash = ?1",
+            [rep.unit.0.to_vec()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kind, "label_record");
+    let v = drmanhattan_core::verify::run(&repo, None, false).unwrap();
+    assert!(v.problems.is_empty(), "{:?}", v.problems);
+}
+
+#[test]
+fn relabel_upgrades_v2_repo() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, None);
+    assert_eq!(user_version(&repo), 2);
+    relabel_to(&repo, r.snapshot, Some("{class}/**"));
+    assert_eq!(user_version(&repo), 3);
+    let cfg = Config::load(&repo.root.join("wmk.toml")).unwrap();
+    assert_eq!(cfg.format_version, 3);
 }

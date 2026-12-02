@@ -101,11 +101,11 @@ struct Bin(Vec<u8>);
 
 /// A 16-byte id as a byte string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct B16(Id);
+pub(crate) struct B16(pub(crate) Id);
 
 /// A 32-byte hash as a byte string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct B32(Hash32);
+pub(crate) struct B32(pub(crate) Hash32);
 
 struct BytesVisitor;
 
@@ -514,7 +514,7 @@ impl Drop for TempFile {
     }
 }
 
-fn to_cbor(item: &impl Serialize, out: impl Write, path: &Path) -> Result<()> {
+pub(crate) fn to_cbor(item: &impl Serialize, out: impl Write, path: &Path) -> Result<()> {
     ciborium::into_writer(item, out).map_err(|e| match e {
         ciborium::ser::Error::Io(e) => Error::io(path, e),
         ciborium::ser::Error::Value(m) => corrupt(format!("cannot encode: {m}")),
@@ -522,7 +522,7 @@ fn to_cbor(item: &impl Serialize, out: impl Write, path: &Path) -> Result<()> {
 }
 
 /// Compress `raw` like any other unit and build its record header.
-fn unit(kind: UnitKind, raw: Vec<u8>, level: i32) -> Result<(RecordHeader, Vec<u8>)> {
+pub(crate) fn unit(kind: UnitKind, raw: Vec<u8>, level: i32) -> Result<(RecordHeader, Vec<u8>)> {
     let hash = Hash32::of(&raw);
     let raw_len = raw.len() as u64;
     let (compression, stored) = encode(&raw, false, level)?;
