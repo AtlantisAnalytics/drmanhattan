@@ -257,9 +257,14 @@ fn build_with(
 ///
 /// Holds the writer lock throughout. The new catalog is built in `tmp/`;
 /// until the final rename, any error removes it and leaves `catalog.sqlite`
-/// (with its `-wal` / `-shm`) and `wmk.toml` as they were. The old catalog is
-/// never deleted: it is hard-linked to `catalog.sqlite.pre-recover-<stamp>`.
-/// Once the rename has happened, later problems are warnings in the report.
+/// (with its `-wal` / `-shm`) as it was. `wmk.toml` is left as it was too,
+/// except when the rebuilt catalog holds labels: then `format_version = 3`
+/// is written before the rename (wmk.toml first, as
+/// `Repo::ensure_format_v3` does), so an error after the build may leave
+/// version 3 in `wmk.toml` beside the old catalog; a version 3 wmk opens
+/// that. The old catalog is never deleted: it is hard-linked to
+/// `catalog.sqlite.pre-recover-<stamp>`. Once the rename has happened,
+/// later problems are warnings in the report.
 pub fn run(repo: &Repo, opts: &RecoverOptions) -> Result<RecoverReport> {
     let _lock = repo.lock_writer()?;
     repo.sweep_tmp()?;
