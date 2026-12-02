@@ -93,6 +93,12 @@ impl LabelPattern {
                 components.push(Component::Literal(part.as_bytes().to_vec()));
             }
         }
+        if seen.is_empty() {
+            return Err(bad(
+                s,
+                "it has no `{name}` capture, so it would label nothing",
+            ));
+        }
         Ok(LabelPattern {
             source: s.to_string(),
             components,
@@ -115,6 +121,7 @@ impl LabelPattern {
             return PathMatch::NoMatch;
         }
         let mut labels = Vec::new();
+        let mut bad_utf8: Option<Vec<u8>> = None;
         for (comp, dir) in self.components.iter().zip(&parts) {
             match comp {
                 Component::Skip => {}
@@ -126,14 +133,15 @@ impl LabelPattern {
                 Component::Capture(name) => match std::str::from_utf8(dir) {
                     Ok(v) => labels.push((name.clone(), v.to_string())),
                     Err(_) => {
-                        return PathMatch::NotUtf8 {
-                            component: dir.to_vec(),
-                        }
+                        bad_utf8.get_or_insert_with(|| dir.to_vec());
                     }
                 },
             }
         }
-        PathMatch::Labels(labels)
+        match bad_utf8 {
+            Some(component) => PathMatch::NotUtf8 { component },
+            None => PathMatch::Labels(labels),
+        }
     }
 }
 
@@ -170,6 +178,10 @@ mod tests {
             "{class}/**/x",
             "{cl/ass}",
             "a{b}c",
+            "**",
+            "*",
+            "data/**",
+            "a/b",
         ] {
             assert!(
                 matches!(LabelPattern::parse(p), Err(Error::Config(_))),
@@ -229,6 +241,14 @@ mod tests {
             labels(&[("class", "cat")])
         );
         assert_eq!(m("data/{class}/**", b"other/cat/x.jpg"), PathMatch::NoMatch);
+    }
+
+    #[test]
+    fn non_utf8_capture_in_a_non_matching_path_is_no_match() {
+        assert_eq!(
+            m("{class}/data/**", b"\xff/other/x.jpg"),
+            PathMatch::NoMatch
+        );
     }
 
     #[test]
