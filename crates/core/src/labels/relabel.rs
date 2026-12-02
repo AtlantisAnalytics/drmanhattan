@@ -27,7 +27,17 @@ pub struct RelabelReport {
 pub fn relabel(repo: &Repo, snapshot: Id, pattern: Option<&LabelPattern>) -> Result<RelabelReport> {
     let _lock = repo.lock_writer()?;
     let cat = Catalog::open(&repo.catalog_path())?;
-    repo.ensure_format_v3(&cat)?;
+    relabel_in(repo, &cat, snapshot, pattern)
+}
+
+/// [`relabel`] on `cat`, with the writer lock already held.
+fn relabel_in(
+    repo: &Repo,
+    cat: &Catalog,
+    snapshot: Id,
+    pattern: Option<&LabelPattern>,
+) -> Result<RelabelReport> {
+    repo.ensure_format_v3(cat)?;
     let conn = &cat.conn;
 
     let exists: bool = conn.query_row(
@@ -64,6 +74,10 @@ pub fn relabel(repo: &Repo, snapshot: Id, pattern: Option<&LabelPattern>) -> Res
     } = write_record(repo, &record)?;
     let pack_id = sealed.id;
 
+    // A relabel that returns must survive a power cut: under the catalog's
+    // `synchronous=NORMAL` the last commits may roll back, so this one
+    // fsyncs the WAL (as `Catalog::upsert_snapshot_durable` does).
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let outcome = (|| -> Result<_> {
         apply(
@@ -145,4 +159,37 @@ fn write_record(repo: &Repo, record: &LabelRecord) -> Result<Written> {
 #[doc(hidden)]
 pub fn __write_record_for_test(repo: &Repo, record: LabelRecord) -> Result<Hash32> {
     Ok(write_record(repo, &record)?.header.unit_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::{self, IngestOptions};
+
+    /// The catalog runs `synchronous=NORMAL`, under which a power cut can
+    /// roll back the last commits. A relabel that returned must survive one,
+    /// so its commit runs under `synchronous=FULL`, as ingest's final
+    /// `upsert_snapshot_durable` does.
+    #[test]
+    fn relabel_commits_with_synchronous_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = Repo::init(&tmp.path().join("r")).unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("cat")).unwrap();
+        std::fs::write(src.join("cat/a.jpg"), b"aaa").unwrap();
+        let snap = ingest::run(&repo, &src, &IngestOptions::default())
+            .unwrap()
+            .snapshot;
+        let cat = Catalog::open(&repo.catalog_path()).unwrap();
+        let sync = |c: &Catalog| -> i64 {
+            c.conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(sync(&cat), 1, "NORMAL by default");
+        let p = LabelPattern::parse("{class}/**").unwrap();
+        let report = relabel_in(&repo, &cat, snap, Some(&p)).unwrap();
+        assert_eq!(report.labelled_files, 1);
+        assert_eq!(sync(&cat), 2, "FULL");
+    }
 }
