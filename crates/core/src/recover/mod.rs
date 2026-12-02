@@ -12,7 +12,10 @@
 //! 3. **Labels**: give each recovered snapshot the pattern of its latest
 //!    `label_record` unit (highest `seq`, then `written_at`, then unit
 //!    hash), or its snapshot record's own, and recompute its `label` rows.
-//!    A catalog holding any pattern or label record is moved to version 3.
+//!    A label record that cannot be read, decoded or parsed is reported
+//!    lost (the relabel it held may have been the latest), and the next
+//!    usable one applies. A catalog holding any pattern or label record is
+//!    moved to version 3.
 //! 4. **Media**: recompute `media` rows from each image's leading bytes.
 //! 5. **Damage**: a snapshot referencing a content with missing units is
 //!    marked `damaged`; its entry rows stay exactly as recorded.
@@ -60,7 +63,9 @@ pub struct DamagedSnapshot {
     pub files: Vec<Vec<u8>>,
 }
 
-/// A `snapshot_record` unit whose snapshot could not be rebuilt.
+/// A `snapshot_record` unit whose snapshot could not be rebuilt, or a
+/// `label_record` unit recover could not use (its `why` then starts with
+/// "label record").
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LostRecord {
@@ -153,8 +158,8 @@ fn lap(mark: &mut Instant) -> u64 {
 }
 
 impl RecoverReport {
-    /// Every recovered snapshot is intact, no snapshot record was lost, and
-    /// no damaged bytes could have held one.
+    /// Every recovered snapshot is intact, no snapshot or label record was
+    /// lost, and no damaged bytes could have held one.
     pub fn intact(&self) -> bool {
         self.damaged.is_empty() && self.lost.is_empty() && self.unaccounted.is_empty()
     }
@@ -212,7 +217,7 @@ fn build_with(
         report.lost.push(LostRecord {
             unit,
             snapshot: None,
-            why: format!("record unit is corrupt: {why}"),
+            why,
         });
     }
 
@@ -791,7 +796,7 @@ fn labels(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
     let recovered: BTreeSet<Id> = report.snapshots.iter().copied().collect();
     let mut by_snapshot: BTreeMap<Id, Vec<(LabelRecord, Hash32)>> = BTreeMap::new();
     for unit in &units {
-        match read_label_record(reader, cat, unit) {
+        match read_label_record(reader, cat, unit)? {
             Ok(rec) if recovered.contains(&rec.snapshot_id) => by_snapshot
                 .entry(rec.snapshot_id)
                 .or_default()
@@ -800,10 +805,13 @@ fn labels(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
                 "label record {unit}: snapshot {} was not recovered",
                 rec.snapshot_id
             )),
-            Err(e) if fatal(&e) => return Err(e),
-            Err(e) => report
-                .warnings
-                .push(format!("label record {unit}: {}", why(e))),
+            // The relabel it held may be the latest: a lost record, not a
+            // warning, so recover does not report the repository intact.
+            Err((snapshot, why)) => report.lost.push(LostRecord {
+                unit: *unit,
+                snapshot,
+                why,
+            }),
         }
     }
     let any_pattern: bool = conn.query_row(
@@ -870,14 +878,41 @@ fn labels(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
     Ok(true)
 }
 
+/// A label record recover cannot use: the snapshot it names, when it
+/// decoded, and why.
+type UnusableLabelRecord = (Option<Id>, String);
+
 /// Read and decode one `label_record` unit; a pattern that does not parse
-/// is corruption too.
-fn read_label_record(reader: &UnitReader, cat: &Catalog, unit: &Hash32) -> Result<LabelRecord> {
-    let rec = LabelRecord::decode(&reader.read_unit(&cat.unit(unit)?)?)?;
+/// makes it unusable too. `Err` only for a failure to read at all.
+fn read_label_record(
+    reader: &UnitReader,
+    cat: &Catalog,
+    unit: &Hash32,
+) -> Result<std::result::Result<LabelRecord, UnusableLabelRecord>> {
+    let bytes = match cat.unit(unit).and_then(|row| reader.read_unit(&row)) {
+        Ok(bytes) => bytes,
+        Err(e) if fatal(&e) => return Err(e),
+        Err(e) => {
+            return Ok(Err((
+                None,
+                format!("label record is unreadable: {}", why(e)),
+            )))
+        }
+    };
+    let rec = match LabelRecord::decode(&bytes) {
+        Ok(rec) => rec,
+        // The message already starts "label record: ".
+        Err(e) => return Ok(Err((None, why(e)))),
+    };
     if let Some(text) = &rec.label_pattern {
-        LabelPattern::parse(text)?;
+        if let Err(e) = LabelPattern::parse(text) {
+            return Ok(Err((
+                Some(rec.snapshot_id),
+                format!("label record pattern cannot be used: {}", why(e)),
+            )));
+        }
     }
-    Ok(rec)
+    Ok(Ok(rec))
 }
 
 /// An image `media` measures, with the units holding its leading bytes.

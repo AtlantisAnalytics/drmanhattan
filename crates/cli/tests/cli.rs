@@ -395,6 +395,50 @@ fn label_command() {
     assert_eq!(v["seq"], 2);
 }
 
+/// A label record recover cannot use is a lost record: exit 2, and the
+/// human output names it as a label record.
+#[test]
+fn recover_reports_lost_label_record() {
+    use drmanhattan_core::ids::{Hash32, Id};
+    use drmanhattan_core::pack::{pack_path, RECORD_HEADER_LEN};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(&repo, &["ingest", src.to_str().unwrap()]);
+    let v = run_json(&repo, &["label", "latest", "--pattern", "{class}/**"]);
+    let unit = Hash32::from_hex(v["unit"].as_str().unwrap()).unwrap();
+    let (pack, offset): (Vec<u8>, i64) = rusqlite::Connection::open(repo.join("catalog.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT pack_id, pack_offset FROM unit WHERE hash = ?1",
+            [unit.0.to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let pack = pack_path(
+        &repo.join("packs"),
+        Id::from_bytes(pack.try_into().unwrap()),
+    );
+    let mut perms = std::fs::metadata(&pack).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+    std::fs::set_permissions(&pack, perms).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[offset as usize + RECORD_HEADER_LEN + 3] ^= 1;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("recover")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains(format!(
+            "lost label record {}",
+            unit.to_hex()
+        )));
+}
+
 // ---- export ----
 
 /// A minimal JPEG start followed by `tag`, so it sniffs as `jpeg`.

@@ -1657,10 +1657,19 @@ fn recover_warns_on_orphan_label_record() {
     assert_eq!(format_version(&repo), 3);
 }
 
-/// A record recover cannot use is a warning naming it, and the next one
+/// The one lost record in `report`, which must be a label record.
+fn lost_label_record(report: &RecoverReport) -> (Hash32, Option<Id>, String) {
+    assert!(!report.intact(), "{report:#?}");
+    assert_eq!(report.lost.len(), 1, "{:#?}", report.lost);
+    let l = &report.lost[0];
+    assert!(l.why.starts_with("label record"), "{l:?}");
+    (l.unit, l.snapshot, l.why.clone())
+}
+
+/// A record recover cannot use is lost (recover exits 2), and the next one
 /// down applies.
 #[test]
-fn recover_skips_label_record_with_unusable_pattern() {
+fn recover_reports_label_record_with_unusable_pattern_lost() {
     let (_tmp, repo, src) = setup();
     label_tree(&src);
     let s = ingest_labelled(&repo, &src, "{class}/**");
@@ -1669,13 +1678,9 @@ fn recover_skips_label_record_with_unusable_pattern() {
         labels::__write_record_for_test(&repo, record(s, 2, Some("no-capture/**"), 200)).unwrap();
 
     let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
-    assert!(report.intact(), "{report:#?}");
-    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
-    assert!(
-        report.warnings[0].starts_with(&format!("label record {bad}: ")),
-        "{:?}",
-        report.warnings
-    );
+    let (unit, snapshot, why) = lost_label_record(&report);
+    assert_eq!((unit, snapshot), (bad, Some(s)));
+    assert!(why.contains("no-capture/**"), "{why}");
     let rows = label_rows(&repo.catalog_path());
     assert!(
         !rows.is_empty() && rows.iter().all(|r| r[1] == "a"),
@@ -1685,6 +1690,50 @@ fn recover_skips_label_record_with_unusable_pattern() {
         label_record_row(&repo.catalog_path(), s),
         Some((1, good.0.to_vec()))
     );
+}
+
+/// An intact `label_record` unit whose payload is not a label record is
+/// lost; which snapshot it was for is unknown.
+#[test]
+fn recover_reports_undecodable_label_record_lost() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let want = label_rows(&repo.catalog_path());
+    let raw = b"not a label record".to_vec();
+    let header = RecordHeader {
+        kind: UnitKind::LabelRecord,
+        compression: Compression::None,
+        unit_hash: Hash32::of(&raw),
+        raw_len: raw.len() as u64,
+        stored_len: raw.len() as u64,
+    };
+    let mut w = PackWriter::create(&repo.packs_dir(), Id::new_v7()).unwrap();
+    w.append(&header, &raw).unwrap();
+    w.seal().unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    let (unit, snapshot, _) = lost_label_record(&report);
+    assert_eq!((unit, snapshot), (header.unit_hash, None));
+    // The snapshot keeps the labels of its own pattern.
+    assert_eq!(label_rows(&repo.catalog_path()), want);
+}
+
+/// A label record with no intact copy is lost too, not just a warning: the
+/// relabel it held is gone.
+#[test]
+fn recover_reports_corrupt_label_record_lost() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let rep = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    flip_unit(&repo, &rep.unit);
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    let (unit, _, _) = lost_label_record(&report);
+    assert_eq!(unit, rep.unit);
 }
 
 #[test]

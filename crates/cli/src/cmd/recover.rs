@@ -163,7 +163,13 @@ impl fmt::Display for Report {
         }
         for l in &self.lost {
             let snap = l.snapshot.as_deref().unwrap_or("unknown snapshot");
-            writeln!(f, "lost snapshot record {} ({snap}): {}", l.unit, l.why)?;
+            // Core marks a lost label record by its `why`.
+            let what = if l.why.starts_with("label record") {
+                "label record"
+            } else {
+                "snapshot record"
+            };
+            writeln!(f, "lost {what} {} ({snap}): {}", l.unit, l.why)?;
         }
         for u in &self.unaccounted {
             writeln!(
