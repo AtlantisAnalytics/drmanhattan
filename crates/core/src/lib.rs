@@ -5,6 +5,7 @@ pub mod config;
 pub mod diff;
 pub mod display;
 pub mod error;
+pub mod export;
 pub mod ids;
 pub mod ingest;
 pub mod labels;
