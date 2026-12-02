@@ -4,6 +4,7 @@ use crate::Cli;
 use anyhow::Result;
 use clap::Args;
 use drmanhattan_core::ingest::{self, IngestOptions, IngestReport};
+use drmanhattan_core::labels::LabelPattern;
 use serde::Serialize;
 use std::fmt;
 use std::path::PathBuf;
@@ -28,6 +29,10 @@ pub struct IngestArgs {
     /// RAM; not a whole-process limit)
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub max_memory: Option<u64>,
+    /// Label files from folder names, e.g. '{class}/**' (moves the
+    /// repository to format version 3)
+    #[arg(long, value_name = "PATTERN")]
+    pub labels: Option<String>,
 }
 
 /// Bytes, or digits followed by a binary suffix: `512M`, `8G` (K, M, G or
@@ -80,6 +85,8 @@ struct Report {
     skipped: Vec<Skipped>,
     unstable: Vec<String>,
     withheld: u64,
+    labelled_files: u64,
+    label_not_utf8: Vec<String>,
 }
 
 impl Report {
@@ -105,6 +112,8 @@ impl Report {
                 .collect(),
             unstable: r.unstable.iter().map(|p| display_bytes(p)).collect(),
             withheld: r.withheld,
+            labelled_files: r.labelled_files,
+            label_not_utf8: r.label_not_utf8.iter().map(|p| display_bytes(p)).collect(),
         }
     }
 }
@@ -134,12 +143,23 @@ impl fmt::Display for Report {
         if self.withheld > 0 {
             write!(f, "\nwithheld: {}", self.withheld)?;
         }
+        if self.labelled_files > 0 {
+            write!(f, "\nlabelled files: {}", self.labelled_files)?;
+        }
+        for p in &self.label_not_utf8 {
+            write!(f, "\nnot labelled (directory name is not UTF-8): {p}")?;
+        }
         Ok(())
     }
 }
 
 /// Returns the exit code: 3 when entries were withheld by screening, else 0.
 pub fn run(cli: &Cli, args: &IngestArgs) -> Result<i32> {
+    let labels = args
+        .labels
+        .as_deref()
+        .map(LabelPattern::parse)
+        .transpose()?;
     let repo = open_repo(cli)?;
     let report = ingest::run(
         &repo,
@@ -150,6 +170,7 @@ pub fn run(cli: &Cli, args: &IngestArgs) -> Result<i32> {
             cross_fs: args.cross_fs,
             workers: args.workers,
             max_memory: args.max_memory,
+            labels,
             ..IngestOptions::default()
         },
     )?;

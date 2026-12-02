@@ -328,3 +328,49 @@ fn hostile_paths_are_escaped_in_error_text() {
     assert!(!stderr.contains('\x1b'), "raw ESC in {stderr:?}");
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
 }
+
+// ---- labels ----
+
+fn label_src(tmp: &Path) -> std::path::PathBuf {
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("cat/sub")).unwrap();
+    std::fs::create_dir_all(src.join("dog")).unwrap();
+    std::fs::write(src.join("cat/a.jpg"), b"aaa").unwrap();
+    std::fs::write(src.join("cat/sub/b.jpg"), b"bbb").unwrap();
+    std::fs::write(src.join("dog/c.jpg"), b"ccc").unwrap();
+    std::fs::write(src.join("README.txt"), b"readme").unwrap();
+    src
+}
+
+#[test]
+fn ingest_labels_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    let v = run_json(
+        &repo,
+        &["ingest", src.to_str().unwrap(), "--labels", "{class}/**"],
+    );
+    assert_eq!(v["labelled_files"], 3);
+    assert_eq!(v["label_not_utf8"], serde_json::json!([]));
+}
+
+#[test]
+fn ingest_rejects_bad_pattern() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("ingest")
+        .arg(&src)
+        .arg("--labels")
+        .arg("**/{x}")
+        .assert()
+        .code(1);
+    let v = run_json(&repo, &["ls"]);
+    assert_eq!(v.as_array().map(|a| a.len()), Some(0), "{v}");
+}
