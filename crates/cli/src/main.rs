@@ -25,10 +25,10 @@ pub struct Cli {
 pub enum Command {
     /// Create a new repository
     Init(cmd::init::InitArgs),
-    /// Replace a snapshot's labels
-    Label(cmd::label::LabelArgs),
     /// Snapshot a directory into the repository
     Ingest(cmd::ingest::IngestArgs),
+    /// Replace a snapshot's labels
+    Label(cmd::label::LabelArgs),
     /// Compute the manifest hash of a live directory
     Manifest(cmd::manifest::ManifestArgs),
     /// Rebuild a snapshot byte-exact in a new directory

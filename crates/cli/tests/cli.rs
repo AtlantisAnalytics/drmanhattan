@@ -18,6 +18,23 @@ fn help_first_line() {
     ));
 }
 
+/// `wmk --help` lists `label` right after `ingest`, which makes the
+/// snapshots it relabels.
+#[test]
+fn help_lists_label_after_ingest() {
+    let out = wmk().arg("--help").output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let at = |name: &str| commands.iter().position(|c| *c == name);
+    assert_eq!(at("label").map(|i| i - 1), at("ingest"), "{commands:?}");
+}
+
 #[test]
 fn init_then_init_fails() {
     let tmp = tempfile::tempdir().unwrap();
