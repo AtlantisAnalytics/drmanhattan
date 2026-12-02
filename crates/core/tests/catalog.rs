@@ -629,7 +629,23 @@ fn upgrade_to_v3_is_idempotent_and_adds_label_record() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(v, 3);
-    conn.execute("SELECT count(*) FROM label_record", []).ok();
+    // (name, notnull, pk) for each column, in order.
+    let cols: Vec<(String, bool, bool)> = conn
+        .prepare("PRAGMA table_info(label_record)")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(1)?, r.get(3)?, r.get::<_, i64>(5)? > 0)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let want: Vec<(String, bool, bool)> = [
+        ("snapshot_id", false, true),
+        ("seq", true, false),
+        ("unit_hash", true, false),
+    ]
+    .iter()
+    .map(|(n, nn, pk)| (n.to_string(), *nn, *pk))
+    .collect();
+    assert_eq!(cols, want);
     assert!(Catalog::open(&path).is_ok());
     assert!(Catalog::open_readonly(&path).is_ok());
 }
