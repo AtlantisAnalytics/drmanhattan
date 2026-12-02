@@ -3,14 +3,16 @@
 //! look (e.g. the catalog will not open).
 //!
 //! `quick` checks, for every unit a selected complete or damaged snapshot references
-//! (its contents' units, its record unit, and the chunks the record index
-//! names): the pack file exists, the record header at the unit's offset
-//! parses, and its hash, kind and lengths equal the unit row; plus the
-//! snapshot's stored manifest hashes. Full adds decompress-and-hash of
-//! every unit, a streaming BLAKE3 over each content's units in order
-//! (which must equal the content hash, so a content mapped to the wrong
-//! units is caught), the whole-pack BLAKE3 of each sealed pack touched,
-//! and a full read of the snapshot record.
+//! (its contents' units, its record unit, the chunks the record index
+//! names, and in a version 3 catalog its latest `label_record` unit): the
+//! pack file exists, the record header at the unit's offset parses, and
+//! its hash, kind and lengths equal the unit row; plus the snapshot's
+//! stored manifest hashes. Full adds decompress-and-hash of every unit, a
+//! streaming BLAKE3 over each content's units in order (which must equal
+//! the content hash, so a content mapped to the wrong units is caught),
+//! the whole-pack BLAKE3 of each sealed pack touched, a full read of the
+//! snapshot record, and a decode of the label record, whose snapshot and
+//! `seq` must match its `label_record` row.
 //!
 //! The calling thread walks the catalog and makes every check except the
 //! content reads, which run on worker threads. Each step of the walk is a
@@ -29,11 +31,13 @@ use crate::display::{display_bytes, display_path};
 use crate::error::{Error, Result};
 use crate::ids::{Hash32, Id};
 use crate::ingest::record;
+use crate::labels::LabelRecord;
 use crate::manifest::{manifest_snapshot, ManifestOptions};
 use crate::model::{ContentRow, EntryKind, SnapshotRow, SnapshotStatus, UnitRow};
 use crate::pack::{pack_path, scan};
 use crate::repo::Repo;
 use crate::unitread::UnitReader;
+use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
@@ -295,6 +299,8 @@ struct Checker<'a> {
     repo: &'a Repo,
     cat: &'a Catalog,
     quick: bool,
+    /// The catalog is version 3 or later, so has a `label_record` table.
+    labels: bool,
     /// Also the only source of pack handles, so verify holds at most its
     /// bounded number open.
     reader: &'a UnitReader,
@@ -534,7 +540,56 @@ impl Checker<'_> {
                 }
             }
         }
+        if self.labels {
+            self.label_record(id)?;
+        }
         self.send(None)
+    }
+
+    /// Check the snapshot's latest `label_record` unit, if it has one, like
+    /// any other unit; when full, also read and decode it and require its
+    /// `snapshot_id` and `seq` to match its catalog row.
+    fn label_record(&mut self, id: Id) -> Result<()> {
+        let row: Option<(i64, Hash32)> = self
+            .cat
+            .conn
+            .query_row(
+                "SELECT seq, unit_hash FROM label_record WHERE snapshot_id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((seq, hash)) = row else {
+            return Ok(());
+        };
+        let Some(unit) = self.unit(id, &hash, false) else {
+            return Ok(());
+        };
+        if self.quick || self.bad.contains(&hash) {
+            return Ok(());
+        }
+        let loc = unit_location(self.repo, &unit);
+        let prefix = format!("snapshot {id}: label record unit {hash}");
+        let rec = match self.reader.read_unit(&unit) {
+            Ok(bytes) => LabelRecord::decode(&bytes),
+            Err(e) => {
+                self.problem(&hash, format!("{prefix}: {e} ({loc})"));
+                return Ok(());
+            }
+        };
+        match rec {
+            Err(e) => self.problem(&hash, format!("{prefix}: {e} ({loc})")),
+            Ok(rec) if rec.snapshot_id != id => self.problem(
+                &hash,
+                format!("{prefix}: names snapshot {}", rec.snapshot_id),
+            ),
+            Ok(rec) if rec.seq != seq => self.problem(
+                &hash,
+                format!("{prefix}: seq {} disagrees with catalog seq {seq}", rec.seq),
+            ),
+            Ok(_) => {}
+        }
+        Ok(())
     }
 
     /// Walk `selected` in report order; returns how many were checked.
@@ -583,6 +638,7 @@ pub fn run_with(repo: &Repo, snapshot: Option<Id>, opts: &VerifyOptions) -> Resu
             .filter(|s| matches!(s.status, SnapshotStatus::Complete | SnapshotStatus::Damaged))
             .collect(),
     };
+    let labels = cat.user_version()? >= 3;
     let reader = UnitReader::new(repo, 64 << 20);
     let workers = worker_count(opts.workers);
     let (cat, reader) = (&cat, &reader);
@@ -608,6 +664,7 @@ pub fn run_with(repo: &Repo, snapshot: Option<Id>, opts: &VerifyOptions) -> Resu
             repo,
             cat,
             quick: opts.quick,
+            labels,
             reader,
             seen: HashSet::new(),
             bad: HashSet::new(),

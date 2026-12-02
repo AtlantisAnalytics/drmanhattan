@@ -278,7 +278,7 @@ impl Catalog {
         }
     }
 
-    fn user_version(&self) -> Result<i64> {
+    pub(crate) fn user_version(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)

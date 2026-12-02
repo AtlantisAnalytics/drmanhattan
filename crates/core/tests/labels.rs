@@ -319,3 +319,78 @@ fn relabel_upgrades_v2_repo() {
     let cfg = Config::load(&repo.root.join("wmk.toml")).unwrap();
     assert_eq!(cfg.format_version, 3);
 }
+
+// ---- verify ----
+
+fn verify(repo: &Repo, quick: bool) -> drmanhattan_core::verify::VerifyReport {
+    drmanhattan_core::verify::run(repo, None, quick).unwrap()
+}
+
+/// Verify checks a relabelled snapshot's label record and its pack.
+#[test]
+fn relabelled_repo_verifies_clean() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, Some("{class}/**"));
+    let (quick, full) = (verify(&repo, true), verify(&repo, false));
+    relabel_to(&repo, r.snapshot, Some("{a}/**"));
+    for (before, quick) in [(quick, true), (full, false)] {
+        let after = verify(&repo, quick);
+        assert!(after.problems.is_empty(), "{:?}", after.problems);
+        assert_eq!(
+            after.units_checked,
+            before.units_checked + 1,
+            "quick {quick}"
+        );
+        assert_eq!(
+            after.packs_checked,
+            before.packs_checked + 1,
+            "quick {quick}"
+        );
+    }
+}
+
+/// A damaged label record is a problem naming its unit for full verify;
+/// quick reads no payloads. The pack holding it fails its BLAKE3 too.
+#[test]
+fn damaged_label_record_fails_full_verify() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, None);
+    let rep = relabel_to(&repo, r.snapshot, Some("{class}/**"));
+    common::flip_unit(&repo, &rep.unit);
+    assert!(verify(&repo, true).problems.is_empty());
+    let problems = verify(&repo, false).problems;
+    let unit = rep.unit.to_string();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains(&format!("label record unit {unit}"))),
+        "{problems:?}"
+    );
+    assert!(
+        problems.iter().any(|p| p.contains("BLAKE3 mismatch")),
+        "{problems:?}"
+    );
+}
+
+/// Full verify decodes the record and requires it to match its row.
+#[test]
+fn label_record_disagreeing_with_its_row_fails_full_verify() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    let r = ingest_with(&repo, &src, None);
+    let rep = relabel_to(&repo, r.snapshot, Some("{class}/**"));
+    db(&repo)
+        .execute("UPDATE label_record SET seq = 7", [])
+        .unwrap();
+    assert!(verify(&repo, true).problems.is_empty());
+    let problems = verify(&repo, false).problems;
+    assert_eq!(
+        problems,
+        vec![format!(
+            "snapshot {}: label record unit {}: seq 1 disagrees with catalog seq 7",
+            r.snapshot, rep.unit
+        )]
+    );
+}
