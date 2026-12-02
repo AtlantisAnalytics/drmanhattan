@@ -104,6 +104,8 @@ pub struct ExportPlan {
     pub excluded_trash: u64,
     /// Selectors that no file entry in scope carries.
     pub unmatched: Vec<Selector>,
+    /// The snapshots in scope, sorted.
+    pub snapshots: Vec<Id>,
 }
 
 /// Whether the file at snapshot-relative `path` is OS trash: a trash file
@@ -228,6 +230,8 @@ pub fn plan(cat: &Catalog, opts: &ExportOptions) -> Result<ExportPlan> {
     }
     out.files = name_files(opts, chosen)?;
     out.lines = label_lines(cat, &named, &datasets, &out.files)?;
+    out.snapshots = datasets.into_keys().collect();
+    out.snapshots.sort();
     Ok(out)
 }
 

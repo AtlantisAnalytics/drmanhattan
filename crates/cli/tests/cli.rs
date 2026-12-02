@@ -394,3 +394,97 @@ fn label_command() {
     let v = run_json(&repo, &["label", "latest", "--clear"]);
     assert_eq!(v["seq"], 2);
 }
+
+// ---- export ----
+
+/// A minimal JPEG start followed by `tag`, so it sniffs as `jpeg`.
+fn jpeg(tag: &str) -> Vec<u8> {
+    let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    b.extend_from_slice(b"JFIF\0");
+    b.extend_from_slice(tag.as_bytes());
+    b
+}
+
+/// A repository with one snapshot of `cat/a.jpg` and `cat/b.jpg`, labelled
+/// by `{class}/**`.
+fn export_repo(tmp: &Path) -> std::path::PathBuf {
+    let repo = tmp.join("r");
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("cat")).unwrap();
+    std::fs::write(src.join("cat/a.jpg"), jpeg("a")).unwrap();
+    std::fs::write(src.join("cat/b.jpg"), jpeg("b")).unwrap();
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(
+        &repo,
+        &["ingest", src.to_str().unwrap(), "--labels", "{class}/**"],
+    );
+    repo
+}
+
+#[test]
+fn export_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = export_repo(tmp.path());
+    let dest = tmp.path().join("out");
+    let v = run_json(
+        &repo,
+        &["export", dest.to_str().unwrap(), "--label", "class=cat"],
+    );
+    assert_eq!(v["files"], 2);
+    assert_eq!(v["label_lines"], 2);
+    assert_eq!(v["unreadable"], serde_json::json!([]));
+    assert_eq!(std::fs::read(dest.join("cat/a.jpg")).unwrap(), jpeg("a"));
+    // The destination now exists, so a second export is refused.
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .args(["export", dest.to_str().unwrap(), "--label", "class=cat"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("destination exists"));
+}
+
+#[test]
+fn export_exit_2_on_unreadable() {
+    use drmanhattan_core::catalog::Catalog;
+    use drmanhattan_core::pack::{pack_path, RECORD_HEADER_LEN};
+    use drmanhattan_core::repo::Repo;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = export_repo(tmp.path());
+    // Flip a payload byte of `cat/a.jpg`'s only unit.
+    let r = Repo::open(&repo).unwrap();
+    let cat = Catalog::open_readonly(&r.catalog_path()).unwrap();
+    let snap = cat.resolve_snapshot("latest").unwrap();
+    let content = cat
+        .entry_by_path(snap, b"cat/a.jpg")
+        .unwrap()
+        .content_hash
+        .unwrap();
+    let unit = &cat.content_units(&content).unwrap()[0];
+    let pack = pack_path(&r.packs_dir(), unit.pack_id);
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[unit.pack_offset as usize + RECORD_HEADER_LEN + 3] ^= 0x01;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    let dest = tmp.path().join("out");
+    let out = wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--json")
+        .args(["export", dest.to_str().unwrap(), "--label", "class=cat"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"], 1);
+    assert_eq!(v["unreadable"][0]["path"], "cat/a.jpg");
+    assert!(dest.join("cat/b.jpg").is_file());
+    assert!(!dest.join("cat/a.jpg").exists());
+}

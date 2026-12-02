@@ -7,10 +7,44 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use drmanhattan_core::ids::Id;
+use drmanhattan_core::catalog::Catalog;
+use drmanhattan_core::ids::{Hash32, Id};
 use drmanhattan_core::pack::{pack_path, RECORD_HEADER_LEN};
 use drmanhattan_core::repo::Repo;
 use filetime::FileTime;
+
+/// XOR one byte of the pack file holding `pack` at `offset`.
+pub fn flip(repo: &Repo, pack: Id, offset: u64) {
+    let path = pack_path(&repo.packs_dir(), pack);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset as usize] ^= 0x01;
+    fs::write(&path, &bytes).unwrap();
+}
+
+/// XOR a payload byte of the unit `hash`.
+pub fn flip_unit(repo: &Repo, hash: &Hash32) {
+    let u = Catalog::open_readonly(&repo.catalog_path())
+        .unwrap()
+        .unit(hash)
+        .unwrap();
+    flip(
+        repo,
+        u.pack_id,
+        (u.pack_offset as usize + RECORD_HEADER_LEN + 3) as u64,
+    );
+}
+
+/// The first unit of the content at `path` in `snapshot`.
+pub fn first_unit(repo: &Repo, snapshot: Id, path: &[u8]) -> Hash32 {
+    let cat = Catalog::open_readonly(&repo.catalog_path()).unwrap();
+    let content = cat
+        .entry_by_path(snapshot, path)
+        .unwrap()
+        .content_hash
+        .unwrap();
+    cat.content_units(&content).unwrap()[0].hash
+}
 
 /// The §7 ordering invariant as seen after a run: every committed unit lies
 /// inside its pack's committed size, which the bytes on disk cover.

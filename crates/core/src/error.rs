@@ -39,6 +39,14 @@ pub enum Error {
     Sqlite(#[from] rusqlite::Error),
     #[error("config error: {0}")]
     Config(String),
+    /// A failure after a partial output directory was created; the
+    /// directory is left in place for inspection.
+    #[error("{source}; the unfinished output is left in {}", display_path(partial))]
+    PartialLeft {
+        partial: PathBuf,
+        #[source]
+        source: Box<Error>,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

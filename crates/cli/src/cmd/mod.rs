@@ -1,5 +1,6 @@
 pub mod cat;
 pub mod diff;
+pub mod export;
 pub mod find;
 pub mod ingest;
 pub mod init;

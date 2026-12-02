@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::TreeBuilder;
+use common::{first_unit, flip, flip_unit, TreeBuilder};
 use drmanhattan_core::catalog::Catalog;
 use drmanhattan_core::compress::Compression;
 use drmanhattan_core::config::Config;
@@ -159,35 +159,6 @@ fn status(path: &Path, snapshot: Id) -> String {
             |r| r.get(0),
         )
         .unwrap()
-}
-
-/// XOR one byte of the pack file holding `pack` at `offset`.
-fn flip(repo: &Repo, pack: Id, offset: u64) {
-    let path = pack_path(&repo.packs_dir(), pack);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    let mut bytes = fs::read(&path).unwrap();
-    bytes[offset as usize] ^= 0x01;
-    fs::write(&path, &bytes).unwrap();
-}
-
-/// XOR a payload byte of the unit `hash`.
-fn flip_unit(repo: &Repo, hash: &Hash32) {
-    let u = catalog(repo).unit(hash).unwrap();
-    flip(
-        repo,
-        u.pack_id,
-        (u.pack_offset as usize + RECORD_HEADER_LEN + 3) as u64,
-    );
-}
-
-fn first_unit(repo: &Repo, snapshot: Id, path: &[u8]) -> Hash32 {
-    let cat = catalog(repo);
-    let content = cat
-        .entry_by_path(snapshot, path)
-        .unwrap()
-        .content_hash
-        .unwrap();
-    cat.content_units(&content).unwrap()[0].hash
 }
 
 #[test]

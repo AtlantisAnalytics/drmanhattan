@@ -1,13 +1,16 @@
 mod common;
 
-use common::TreeBuilder;
+use common::{first_unit, flip_unit, TreeBuilder};
 use drmanhattan_core::catalog::Catalog;
 use drmanhattan_core::display::display_bytes;
+use drmanhattan_core::error::Result;
 use drmanhattan_core::export::plan::{plan, ExportOptions, ExportPlan, Selector};
+use drmanhattan_core::export::{self, ExportReport};
 use drmanhattan_core::ids::{Hash32, Id};
 use drmanhattan_core::ingest::{self, IngestOptions};
 use drmanhattan_core::labels::LabelPattern;
 use drmanhattan_core::repo::Repo;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -77,17 +80,57 @@ impl Fixture {
         selectors: &[&str],
         all_files: bool,
     ) -> drmanhattan_core::error::Result<ExportPlan> {
-        let opts = ExportOptions {
-            selectors: selectors
-                .iter()
-                .map(|s| Selector::parse(s).unwrap())
-                .collect(),
-            snapshots: Vec::new(),
-            all_files,
-            workers: 1,
-        };
-        plan(&self.catalog(), &opts)
+        plan(&self.catalog(), &options(selectors, all_files))
     }
+
+    fn export(&self, dest: &Path, selectors: &[&str]) -> Result<ExportReport> {
+        export::run(&self.repo, dest, &options(selectors, false))
+    }
+}
+
+fn options(selectors: &[&str], all_files: bool) -> ExportOptions {
+    ExportOptions {
+        selectors: selectors
+            .iter()
+            .map(|s| Selector::parse(s).unwrap())
+            .collect(),
+        snapshots: Vec::new(),
+        all_files,
+        workers: 2,
+    }
+}
+
+/// Every name in `dir`, sorted.
+fn listing(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let rel = p.strip_prefix(dir).unwrap();
+                out.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn csv(dest: &Path) -> String {
+    std::fs::read_to_string(dest.join("labels.csv")).unwrap()
 }
 
 fn paths(p: &ExportPlan) -> Vec<String> {
@@ -318,4 +361,209 @@ fn export_named_snapshots_limit_scope() {
     let p = plan(&fx.catalog(), &opts).unwrap();
     assert_eq!(paths(&p), ["cat/a.jpg"]);
     assert!(p.lines.iter().all(|l| l.snapshot == a));
+    assert_eq!(p.snapshots, [a]);
+}
+
+// ---- writing ----
+
+const HEADER: &str = "file,scheme,value,snapshot,dataset,original_path";
+
+#[test]
+fn export_writes_tree_csv_and_json() {
+    let mut fx = Fixture::new();
+    let (a, b, c) = (jpeg("a"), jpeg("b"), jpeg("c"));
+    let s1 = fx.ingest(
+        &[
+            (b"cat/a.jpg", &a),
+            (b"cat/b.jpg", &b),
+            (b"dog/d.jpg", &jpeg("d")),
+        ],
+        "{class}/**",
+        None,
+        |t| {
+            t.mode(b"cat/a.jpg", 0o640)
+                .mtime(b"cat/a.jpg", 1_500_000_000_123_456_789);
+        },
+    );
+    // Overlaps the first: the same content as `cat/a.jpg` under another name.
+    let s2 = fx.ingest(
+        &[(b"cat/a2.jpg", &a), (b"cat/c.jpg", &c)],
+        "{class}/**",
+        Some("set-B"),
+        |_| {},
+    );
+    let dest = fx.tmp.path().join("out");
+    let r = fx.export(&dest, &["class=cat"]).unwrap();
+
+    assert_eq!(
+        files_under(&dest),
+        [
+            "cat/a.jpg",
+            "cat/b.jpg",
+            "cat/c.jpg",
+            "export.json",
+            "labels.csv"
+        ]
+    );
+    for (name, bytes) in [("a.jpg", &a), ("b.jpg", &b), ("c.jpg", &c)] {
+        assert_eq!(&std::fs::read(dest.join("cat").join(name)).unwrap(), bytes);
+    }
+    let md = std::fs::metadata(dest.join("cat/a.jpg")).unwrap();
+    assert_eq!(md.permissions().mode() & 0o777, 0o640);
+    let mtime = filetime::FileTime::from_last_modification_time(&md);
+    assert_eq!(
+        (mtime.unix_seconds(), mtime.nanoseconds()),
+        (1_500_000_000, 123_456_789)
+    );
+    for d in [dest.clone(), dest.join("cat")] {
+        let mode = std::fs::metadata(&d).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{}", d.display());
+    }
+
+    let root1 = display_bytes(&fx.catalog().snapshot(s1).unwrap().source_root);
+    let text = csv(&dest);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            HEADER.to_string(),
+            format!("cat/a.jpg,class,cat,{s1},{root1},cat/a.jpg"),
+            format!("cat/a.jpg,class,cat,{s2},set-B,cat/a2.jpg"),
+            format!("cat/b.jpg,class,cat,{s1},{root1},cat/b.jpg"),
+            format!("cat/c.jpg,class,cat,{s2},set-B,cat/c.jpg"),
+        ]
+    );
+    assert!(text.ends_with('\n'));
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dest.join("export.json")).unwrap()).unwrap();
+    assert_eq!(json["selectors"], serde_json::json!(["class=cat"]));
+    let mut snaps = [s1.to_string(), s2.to_string()];
+    snaps.sort();
+    assert_eq!(json["snapshots"], serde_json::json!(snaps));
+    assert_eq!(json["all_files"], false);
+    assert_eq!(json["files"], 3);
+    assert_eq!(json["bytes"], (a.len() + b.len() + c.len()) as u64);
+    assert_eq!(json["label_lines"], 4);
+    assert!(json["wmk_version"].is_string());
+
+    assert_eq!((r.files, r.label_lines, r.multi_dataset_files), (3, 4, 1));
+    assert_eq!(r.bytes, (a.len() + b.len() + c.len()) as u64);
+    assert!(r.unreadable.is_empty() && r.unmatched.is_empty());
+    assert!(
+        !listing(fx.tmp.path())
+            .iter()
+            .any(|n| n.contains("wmk-partial")),
+        "{:?}",
+        listing(fx.tmp.path())
+    );
+}
+
+#[test]
+fn export_refuses_existing_destination() {
+    let mut fx = Fixture::new();
+    fx.ingest(&[(b"cat/x.jpg", &jpeg("x"))], "{class}/**", None, |_| {});
+    let dest = fx.tmp.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(fx.tmp.path().join("afile"), b"not a dir").unwrap();
+    let before = listing(fx.tmp.path());
+    let err = fx.export(&dest, &["class=cat"]).unwrap_err();
+    assert!(err.to_string().contains("destination exists"), "{err}");
+    assert!(listing(&dest).is_empty());
+    // A missing parent, or a parent that is not a directory, is refused too.
+    for bad in ["missing/out", "afile/out"] {
+        let err = fx.export(&fx.tmp.path().join(bad), &["class=cat"]);
+        assert!(err.is_err(), "{bad}");
+    }
+    assert_eq!(listing(fx.tmp.path()), before);
+}
+
+#[test]
+fn export_skips_unreadable_and_reports() {
+    let mut fx = Fixture::new();
+    let s = fx.ingest(
+        &[(b"cat/a.jpg", &jpeg("a")), (b"cat/b.jpg", &jpeg("b"))],
+        "{class}/**",
+        Some("set"),
+        |_| {},
+    );
+    flip_unit(&fx.repo, &first_unit(&fx.repo, s, b"cat/a.jpg"));
+    let dest = fx.tmp.path().join("out");
+    let r = fx.export(&dest, &["class=cat"]).unwrap();
+    assert_eq!(r.unreadable.len(), 1, "{:?}", r.unreadable);
+    assert_eq!(r.unreadable[0].0, b"cat/a.jpg");
+    assert_eq!((r.files, r.label_lines), (1, 2));
+    assert_eq!(
+        files_under(&dest),
+        ["cat/b.jpg", "export.json", "labels.csv"]
+    );
+    let text = csv(&dest);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            HEADER.to_string(),
+            format!(",class,cat,{s},set,cat/a.jpg"),
+            format!("cat/b.jpg,class,cat,{s},set,cat/b.jpg"),
+        ]
+    );
+    assert!(!listing(fx.tmp.path())
+        .iter()
+        .any(|n| n.contains("wmk-partial")));
+}
+
+#[test]
+fn export_csv_quotes_commas() {
+    let mut fx = Fixture::new();
+    fx.ingest(
+        &[(b"a,b/x.jpg", &jpeg("x")), (b"q\"t/y.jpg", &jpeg("y"))],
+        "{class}/**",
+        Some("set, with comma"),
+        |_| {},
+    );
+    let dest = fx.tmp.path().join("out");
+    fx.export(&dest, &["class=a,b", "class=q\"t"]).unwrap();
+    let text = csv(&dest);
+    assert!(text.contains("\"a,b/x.jpg\",class,\"a,b\","), "{text}");
+    assert!(
+        text.contains(",\"set, with comma\",\"a,b/x.jpg\"\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"q\"\"t/y.jpg\",class,\"q\"\"t\","),
+        "{text}"
+    );
+    assert!(dest.join("a,b/x.jpg").is_file());
+}
+
+#[test]
+fn export_deterministic() {
+    let mut fx = Fixture::new();
+    let shared = jpeg("shared");
+    fx.ingest(
+        &[
+            (b"train/cat/1.jpg", &shared),
+            (b"val/cat/2.jpg", &jpeg("2")),
+        ],
+        "{split}/{class}/**",
+        Some("one"),
+        |_| {},
+    );
+    fx.ingest(
+        &[(b"cat/9.jpg", &shared), (b"dog/3.jpg", &jpeg("3"))],
+        "{class}/**",
+        Some("two"),
+        |_| {},
+    );
+    let (d1, d2) = (fx.tmp.path().join("out1"), fx.tmp.path().join("out2"));
+    fx.export(&d1, &["class=cat", "class=dog"]).unwrap();
+    fx.export(&d2, &["class=cat", "class=dog"]).unwrap();
+    for name in ["labels.csv", "export.json"] {
+        assert_eq!(
+            std::fs::read(d1.join(name)).unwrap(),
+            std::fs::read(d2.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    assert_eq!(files_under(&d1), files_under(&d2));
 }
