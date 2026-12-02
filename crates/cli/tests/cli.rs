@@ -390,6 +390,9 @@ fn ingest_rejects_bad_pattern() {
         .code(1);
     let v = run_json(&repo, &["ls"]);
     assert_eq!(v.as_array().map(|a| a.len()), Some(0), "{v}");
+    // Refused before the repository moved to format version 3.
+    let toml = std::fs::read_to_string(repo.join("wmk.toml")).unwrap();
+    assert!(toml.contains("format_version = 2"), "{toml}");
 }
 
 #[test]
