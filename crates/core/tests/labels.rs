@@ -107,18 +107,25 @@ fn non_utf8_class_is_reported_not_labelled() {
     tree(&src);
     // Some filesystems (APFS) refuse non-UTF-8 names; the catalog-level
     // test below covers the behaviour there.
-    if std::fs::create_dir(src.join(std::ffi::OsStr::from_bytes(b"\xff"))).is_err() {
+    if std::fs::create_dir(src.join(std::ffi::OsStr::from_bytes(b"\x80"))).is_err() {
         eprintln!("filesystem rejects non-UTF-8 names; skipping");
         return;
     }
+    // Files are labelled in bytewise path order: `\x80/` comes after
+    // `cat/` and `dog/`, and `é/` (0xc3 0xa9) after it, so a file is
+    // labelled after the one that is not.
     let mut t = TreeBuilder::new(&src);
-    t.file(b"\xff/x.jpg", b"xxx");
+    t.file(b"\x80/x.jpg", b"xxx");
+    t.file("é/y.jpg".as_bytes(), b"yyy");
     let report = ingest_with(&repo, &src, Some("{class}/**"));
-    assert_eq!(report.label_not_utf8, vec![b"\xff/x.jpg".to_vec()]);
-    assert_eq!(report.labelled_files, 3);
+    assert_eq!(report.label_not_utf8, vec![b"\x80/x.jpg".to_vec()]);
+    assert_eq!(report.labelled_files, 4);
     let rows = label_rows(&repo);
-    assert!(rows.iter().all(|(p, _, _)| p != b"\xff/x.jpg"));
+    assert!(rows.iter().all(|(p, _, _)| p != b"\x80/x.jpg"));
     assert!(rows.iter().any(|(p, _, _)| p == b"cat/a.jpg"));
+    assert!(rows
+        .iter()
+        .any(|(p, _, v)| p == "é/y.jpg".as_bytes() && v == "é"));
 }
 
 #[test]
@@ -138,6 +145,8 @@ fn replace_labels_reports_non_utf8_paths_and_replaces_rows() {
     use drmanhattan_core::labels::replace_labels;
     let (_tmp, repo, src) = setup();
     tree(&src);
+    // Labelled after `\x80/x.jpg` in bytewise path order (0xc3 > 0x80).
+    TreeBuilder::new(&src).file("é/y.jpg".as_bytes(), b"yyy");
     let report = ingest_with(&repo, &src, None);
     let conn = db(&repo);
     // A file under a directory whose name is not UTF-8, added by hand.
@@ -151,12 +160,12 @@ fn replace_labels_reports_non_utf8_paths_and_replaces_rows() {
     let bad_dir = Id::new_v7();
     let bad_file = Id::new_v7();
     for (id, par, name, path, kind) in [
-        (bad_dir, parent.clone(), &b"\xff"[..], &b"\xff"[..], "dir"),
+        (bad_dir, parent.clone(), &b"\x80"[..], &b"\x80"[..], "dir"),
         (
             bad_file,
             bad_dir.as_bytes().to_vec(),
             &b"x.jpg"[..],
-            &b"\xff/x.jpg"[..],
+            &b"\x80/x.jpg"[..],
             "file",
         ),
     ] {
@@ -171,14 +180,14 @@ fn replace_labels_reports_non_utf8_paths_and_replaces_rows() {
     let cat = Catalog::open(&repo.catalog_path()).unwrap();
     let p = LabelPattern::parse("{class}/**").unwrap();
     let stats = replace_labels(&cat, report.snapshot, Some(&p)).unwrap();
-    assert_eq!(stats.labelled_files, 3);
-    assert_eq!(stats.not_utf8, vec![b"\xff/x.jpg".to_vec()]);
+    assert_eq!(stats.labelled_files, 4);
+    assert_eq!(stats.not_utf8, vec![b"\x80/x.jpg".to_vec()]);
     // Running again replaces rather than duplicates; None clears.
     assert_eq!(
         replace_labels(&cat, report.snapshot, Some(&p)).unwrap(),
         stats
     );
-    assert_eq!(label_rows(&repo).len(), 3);
+    assert_eq!(label_rows(&repo).len(), 4);
     replace_labels(&cat, report.snapshot, None).unwrap();
     assert!(label_rows(&repo).is_empty());
 }
