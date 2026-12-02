@@ -289,6 +289,25 @@ fn relabel_writes_a_label_record_unit() {
     assert!(v.problems.is_empty(), "{:?}", v.problems);
 }
 
+/// An unknown snapshot is refused before the upgrade: the repository keeps
+/// format version 2.
+#[test]
+fn relabel_unknown_snapshot_leaves_v2_repo_at_v2() {
+    let (_tmp, repo, src) = setup();
+    tree(&src);
+    ingest_with(&repo, &src, None);
+    let p = LabelPattern::parse("{class}/**").unwrap();
+    let unknown = drmanhattan_core::ids::Id::new_v7();
+    let err = labels::relabel(&repo, unknown, Some(&p)).unwrap_err();
+    assert!(
+        matches!(err, drmanhattan_core::error::Error::NotFound(_)),
+        "{err:?}"
+    );
+    assert_eq!(user_version(&repo), 2);
+    let cfg = Config::load(&repo.root.join("wmk.toml")).unwrap();
+    assert_eq!(cfg.format_version, 2);
+}
+
 #[test]
 fn relabel_upgrades_v2_repo() {
     let (_tmp, repo, src) = setup();

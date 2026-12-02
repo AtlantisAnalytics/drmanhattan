@@ -37,9 +37,9 @@ fn relabel_in(
     snapshot: Id,
     pattern: Option<&LabelPattern>,
 ) -> Result<RelabelReport> {
-    repo.ensure_format_v3(cat)?;
     let conn = &cat.conn;
-
+    // Before the upgrade: an unknown snapshot leaves the repository's
+    // format version as it was.
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM snapshot WHERE id = ?1)",
         [&snapshot],
@@ -48,6 +48,7 @@ fn relabel_in(
     if !exists {
         return Err(Error::NotFound(format!("snapshot {snapshot}")));
     }
+    repo.ensure_format_v3(cat)?;
     let previous: Option<i64> = conn
         .query_row(
             "SELECT seq FROM label_record WHERE snapshot_id = ?1",
