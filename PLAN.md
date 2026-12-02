@@ -110,12 +110,18 @@ found 0 problems. Peak RSS stayed near 200 MB.
   locally, copy only missing units) is worth building only if combining
   becomes routine or a link is slow. Not yet measured: ingest of many
   small files over NFS; the first real dataset ingest will show it.
-- **Now: labels and `wmk export`** (design approved 2026-12-01,
+- **Labels and `wmk export`** (design approved 2026-12-01,
   `docs/superpowers/specs/2026-12-01-labels-and-export-design.md`):
   folder-pattern labels at ingest, `wmk label`, label records so relabels
   survive `recover`, and an export that writes one copy of each image in
-  a class folder plus `labels.csv`. Format version 3, release 0.4.0.
-  Implementation plan next.
+  a class folder plus `labels.csv`. Format version 3. Implemented on
+  branch `feat/labels-export` (2026-12-01); release 0.4.0 pending (the
+  version bump comes with the release). Open items:
+  - The test `ingest::budget::tests::first_come_first_served` failed once
+    (a race after `drop(big)`); flaky, not yet fixed.
+  - Non-UTF-8 names in `labels.csv` are display-escaped, while the
+    exported file on disk keeps its raw bytes, so such a row does not
+    name its file byte for byte. Revisit after trying real exports.
 - **Later, a separate package:** a training-centric companion to wmk
   (wmk stays focused on building datasets). Train/validation/test splits,
   and split leakage between overlapping datasets, belong there.
