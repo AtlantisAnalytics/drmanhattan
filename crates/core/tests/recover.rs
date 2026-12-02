@@ -1603,8 +1603,98 @@ fn recover_keeps_relabel() {
     assert_eq!(next.seq, 2);
 }
 
+/// The unit hash `rec` gets when written.
+fn record_hash(rec: &LabelRecord) -> Hash32 {
+    Hash32::of(&rec.encode().unwrap())
+}
+
+/// `rec` with the first `written_at` at or after its own whose unit hash
+/// satisfies `want`, so a test can set the hash order against the order
+/// it checks.
+fn with_hash(mut rec: LabelRecord, want: impl Fn(Hash32) -> bool) -> LabelRecord {
+    while !want(record_hash(&rec)) {
+        rec.written_at += 1;
+    }
+    rec
+}
+
+/// After recover, the snapshot's label record row is `(seq, unit)`, every
+/// label row has `scheme`, and a "share seq" warning was given iff `tie`.
+fn assert_label_winner(repo: &Repo, s: Id, seq: i64, unit: Hash32, scheme: &str, tie: bool) {
+    let report = recover::run(repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    let tied = report
+        .warnings
+        .iter()
+        .any(|w| w.contains(&format!("share seq {seq}")));
+    assert_eq!(tied, tie, "{:?}", report.warnings);
+    let rows = label_rows(&repo.catalog_path());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == scheme), "{rows:?}");
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((seq, unit.0.to_vec()))
+    );
+}
+
+/// Review focus 1: a relabel crashed after its pack write and before its
+/// catalog commit, so the next relabel reused its `seq`. The real relabel
+/// is the later one and wins.
 #[test]
-fn recover_prefers_later_written_at_on_seq_tie() {
+fn recover_label_seq_tie_after_crash_prefers_the_next_relabel() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let orphan = record(s, 1, Some("{x}/**"), now - 1_000_000_000);
+    labels::__write_record_for_test(&repo, orphan).unwrap();
+    let real = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    assert_eq!(real.seq, 1, "the catalog never counted the orphan");
+    assert_label_winner(&repo, s, 1, real.unit, "a", true);
+}
+
+/// The later `written_at` wins a `seq` tie even when its unit hash is the
+/// smaller, so the hash order alone would pick the other.
+#[test]
+fn recover_label_seq_tie_written_at_beats_unit_hash() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let earlier = record(s, 1, Some("{x}/**"), 100);
+    let earlier_hash = record_hash(&earlier);
+    let later = with_hash(record(s, 1, Some("{a}/**"), 200), |h| h < earlier_hash);
+    assert!(later.written_at > earlier.written_at);
+    assert_eq!(
+        labels::__write_record_for_test(&repo, earlier).unwrap(),
+        earlier_hash
+    );
+    let later_hash = labels::__write_record_for_test(&repo, later).unwrap();
+    assert!(later_hash < earlier_hash);
+    assert_label_winner(&repo, s, 1, later_hash, "a", true);
+}
+
+/// A higher `seq` wins over a later `written_at` (and a larger unit hash).
+#[test]
+fn recover_label_higher_seq_beats_later_written_at() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let higher = record(s, 2, Some("{a}/**"), 100);
+    let higher_hash = record_hash(&higher);
+    let lower = with_hash(record(s, 1, Some("{x}/**"), 200), |h| h > higher_hash);
+    labels::__write_record_for_test(&repo, lower).unwrap();
+    assert_eq!(
+        labels::__write_record_for_test(&repo, higher).unwrap(),
+        higher_hash
+    );
+    assert_label_winner(&repo, s, 2, higher_hash, "a", false);
+}
+
+#[test]
+fn recover_label_seq_tie_prefers_later_written_at() {
     let (_tmp, repo, src) = setup();
     label_tree(&src);
     let s = ingest(&repo, &src);
