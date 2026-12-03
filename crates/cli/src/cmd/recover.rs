@@ -26,6 +26,8 @@ struct DamagedSnapshot {
 #[derive(Serialize)]
 struct LostRecord {
     unit: String,
+    /// `snapshot_record` or `label_record`.
+    kind: &'static str,
     snapshot: Option<String>,
     why: String,
 }
@@ -106,6 +108,7 @@ impl Report {
                 .iter()
                 .map(|l| LostRecord {
                     unit: l.unit.to_string(),
+                    kind: l.kind.as_str(),
                     snapshot: l.snapshot.map(|s| s.to_string()),
                     why: l.why.clone(),
                 })
@@ -163,12 +166,7 @@ impl fmt::Display for Report {
         }
         for l in &self.lost {
             let snap = l.snapshot.as_deref().unwrap_or("unknown snapshot");
-            // Core marks a lost label record by its `why`.
-            let what = if l.why.starts_with("label record") {
-                "label record"
-            } else {
-                "snapshot record"
-            };
+            let what = l.kind.replace('_', " ");
             writeln!(f, "lost {what} {} ({snap}): {}", l.unit, l.why)?;
         }
         for u in &self.unaccounted {
@@ -211,8 +209,8 @@ impl fmt::Display for Report {
     }
 }
 
-/// Returns 0 when every recovered snapshot is intact, no snapshot record
-/// was lost and no damaged bytes are unaccounted for, else 2. Needs only
+/// Returns 0 when every recovered snapshot is intact, no snapshot or label
+/// record was lost and no damaged bytes are unaccounted for, else 2. Needs only
 /// `wmk.toml`: the catalog may be missing or unusable.
 pub fn run(cli: &Cli, args: &RecoverArgs) -> Result<i32> {
     let repo = open_repo(cli)?;
