@@ -62,6 +62,7 @@ struct Report {
 struct Steps {
     scan: u64,
     replay: u64,
+    labels: u64,
     media: u64,
     damage: u64,
     check: u64,
@@ -72,9 +73,11 @@ impl fmt::Display for Steps {
         let s = |ms: u64| ms as f64 / 1000.0;
         write!(
             f,
-            "steps: scan {:.1}s, replay {:.1}s, media {:.1}s, damage {:.1}s, check {:.1}s",
+            "steps: scan {:.1}s, replay {:.1}s, labels {:.1}s, media {:.1}s, damage {:.1}s, \
+             check {:.1}s",
             s(self.scan),
             s(self.replay),
+            s(self.labels),
             s(self.media),
             s(self.damage),
             s(self.check)
@@ -133,6 +136,7 @@ impl Report {
             steps_ms: Steps {
                 scan: r.steps.scan_ms,
                 replay: r.steps.replay_ms,
+                labels: r.steps.labels_ms,
                 media: r.steps.media_ms,
                 damage: r.steps.damage_ms,
                 check: r.steps.check_ms,
@@ -159,7 +163,13 @@ impl fmt::Display for Report {
         }
         for l in &self.lost {
             let snap = l.snapshot.as_deref().unwrap_or("unknown snapshot");
-            writeln!(f, "lost snapshot record {} ({snap}): {}", l.unit, l.why)?;
+            // Core marks a lost label record by its `why`.
+            let what = if l.why.starts_with("label record") {
+                "label record"
+            } else {
+                "snapshot record"
+            };
+            writeln!(f, "lost {what} {} ({snap}): {}", l.unit, l.why)?;
         }
         for u in &self.unaccounted {
             writeln!(

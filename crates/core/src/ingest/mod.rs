@@ -29,6 +29,7 @@ use crate::catalog::writer::{spawn_catalog_writer, CatalogOp};
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::ids::{Hash32, Id};
+use crate::labels::{replace_labels, LabelPattern, LabelStats};
 use crate::manifest::{manifest_snapshot, ManifestOptions};
 use crate::model::{EntryKind, EntryRow, EntryStatus, SnapshotRow, SnapshotStatus};
 use crate::repo::Repo;
@@ -60,6 +61,9 @@ pub struct IngestOptions {
     /// yet stored). `None` means a quarter of physical RAM. A file larger
     /// than the cap is still ingested, alone. Not a whole-process limit.
     pub max_memory: Option<u64>,
+    /// Label file entries from their folder names. Moves the repository to
+    /// format version 3 before the walk starts.
+    pub labels: Option<LabelPattern>,
     /// Test seam: commit barrier after this many buffered catalog ops
     /// instead of 10_000. `None` (the default) is the production value.
     #[doc(hidden)]
@@ -108,6 +112,10 @@ pub struct IngestReport {
     pub skipped: Vec<(Vec<u8>, SkipReason)>,
     pub unstable: Vec<Vec<u8>>,
     pub withheld: u64,
+    /// Files that received a label (0 without `labels`).
+    pub labelled_files: u64,
+    /// Files with a non-UTF-8 directory name the pattern needed, sorted.
+    pub label_not_utf8: Vec<Vec<u8>>,
     pub manifest_hash: Hash32,
     pub elapsed_ms: u64,
     /// Test seam: the most file data held in memory at once, in bytes.
@@ -146,7 +154,11 @@ pub fn run(repo: &Repo, source: &Path, opts: &IngestOptions) -> Result<IngestRep
     }
     // A fresh repository may lack the file (no packs, guard passed); the
     // readers below open it read-only, so create it first.
-    drop(Catalog::open(&repo.catalog_path())?);
+    let cat = Catalog::open(&repo.catalog_path())?;
+    if opts.labels.is_some() {
+        repo.ensure_format_v3(&cat)?;
+    }
+    drop(cat);
     let (host, source_root) = recorded_identity(opts, &source);
     let snap = SnapshotRow {
         id: Id::new_v7(),
@@ -164,7 +176,7 @@ pub fn run(repo: &Repo, source: &Path, opts: &IngestOptions) -> Result<IngestRep
         entry_count: None,
         file_bytes: None,
         screened_out: 0,
-        label_pattern: None,
+        label_pattern: opts.labels.as_ref().map(|p| p.to_string()),
     };
     let result = pipeline(repo, &source, opts, &snap, &NoopScreener)
         .and_then(|out| finish(repo, out, started));
@@ -202,12 +214,14 @@ struct PipelineOutput {
     /// The final snapshot row, `record_unit` included.
     row: SnapshotRow,
     manifest_hash: Hash32,
+    labels: LabelStats,
     peak_buffered: u64,
 }
 
 /// What the finish phase produced before storage was closed.
 struct Sealed {
     stats: StorageStats,
+    labels: LabelStats,
     row: SnapshotRow,
     manifest_hash: Hash32,
 }
@@ -372,7 +386,14 @@ fn pipeline(
                 }
             }
             if !shared.aborted() {
-                match seal_snapshot(repo, snap, &st_tx, source, opts.allow_unstable) {
+                match seal_snapshot(
+                    repo,
+                    snap,
+                    &st_tx,
+                    source,
+                    opts.allow_unstable,
+                    opts.labels.as_ref(),
+                ) {
                     Ok(s) => sealed = Some(s),
                     Err(h) => shared.halt(h),
                 }
@@ -401,6 +422,7 @@ fn pipeline(
         skipped,
         row: sealed.row,
         manifest_hash: sealed.manifest_hash,
+        labels: sealed.labels,
         peak_buffered: budget.peak(),
     })
 }
@@ -424,6 +446,7 @@ fn seal_snapshot(
     storage: &crossbeam_channel::Sender<StorageMsg>,
     source: &Path,
     allow_unstable: bool,
+    labels: Option<&LabelPattern>,
 ) -> Stage<Sealed> {
     let mut stats = flush(storage)?;
     let cat = Catalog::open_readonly(&repo.catalog_path())?;
@@ -443,6 +466,16 @@ fn seal_snapshot(
             .unstable
             .extend(marks.into_iter().filter(|m| m.newly).map(|m| m.path));
     }
+    // Labels get their own transaction after the entries are durable and
+    // before the record is written: a crash here leaves the snapshot
+    // incomplete, never complete and half labelled.
+    let label_stats = match labels {
+        Some(p) => {
+            let wcat = Catalog::open(&repo.catalog_path())?;
+            replace_labels(&wcat, snap.id, Some(p))?
+        }
+        None => LabelStats::default(),
+    };
     let h = manifest_snapshot(
         &cat,
         snap.id,
@@ -482,6 +515,7 @@ fn seal_snapshot(
     fail::fail_point!("ingest::kill::record_durable", |_| crate::kill());
     Ok(Sealed {
         stats,
+        labels: label_stats,
         row: SnapshotRow {
             record_unit: Some(unit),
             ..row
@@ -641,6 +675,7 @@ fn finish(repo: &Repo, out: PipelineOutput, started: Instant) -> Result<IngestRe
         skipped,
         row,
         manifest_hash,
+        labels,
         peak_buffered,
     } = out;
     // Storage is closed by now: the last pack is sealed.
@@ -664,6 +699,8 @@ fn finish(repo: &Repo, out: PipelineOutput, started: Instant) -> Result<IngestRe
         skipped,
         unstable: stats.unstable,
         withheld: 0,
+        labelled_files: labels.labelled_files,
+        label_not_utf8: labels.not_utf8,
         manifest_hash,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         peak_buffered,
@@ -674,7 +711,7 @@ pub(crate) fn to_i64(v: u64, what: &str) -> Result<i64> {
     i64::try_from(v).map_err(|_| Error::Corrupt(format!("{what} {v} exceeds i64")))
 }
 
-fn now_ns() -> Result<i64> {
+pub(crate) fn now_ns() -> Result<i64> {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| Error::Corrupt(format!("system clock before the Unix epoch: {e}")))?;

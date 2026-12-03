@@ -537,7 +537,7 @@ fn future_user_version_rejected() {
     let (_t, path) = setup();
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.pragma_update(None, "user_version", 3).unwrap();
+        c.pragma_update(None, "user_version", 4).unwrap();
     }
     assert!(matches!(Catalog::open(&path), Err(Error::Corrupt(_))));
     assert!(matches!(
@@ -601,9 +601,9 @@ fn version_1_repository_opens_and_stays_1() {
 }
 
 #[test]
-fn version_3_is_refused() {
+fn version_4_is_refused() {
     let (_tmp, path) = setup();
-    set_user_version(&path, 3);
+    set_user_version(&path, 4);
     assert!(Catalog::open(&path).is_err());
     assert!(Catalog::open_readonly(&path).is_err());
 }
@@ -615,4 +615,37 @@ fn damaged_status_round_trips() {
     let s = snap(Id::new_v7(), SnapshotStatus::Damaged, 5);
     cat.upsert_snapshot(&s).unwrap();
     assert_eq!(cat.snapshot(s.id).unwrap(), s);
+}
+
+#[test]
+fn upgrade_to_v3_is_idempotent_and_adds_label_record() {
+    let (_tmp, path) = setup();
+    let cat = Catalog::open(&path).unwrap();
+    cat.upgrade_to_v3().unwrap();
+    cat.upgrade_to_v3().unwrap();
+    drop(cat);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let v: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 3);
+    // (name, notnull, pk) for each column, in order.
+    let cols: Vec<(String, bool, bool)> = conn
+        .prepare("PRAGMA table_info(label_record)")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(1)?, r.get(3)?, r.get::<_, i64>(5)? > 0)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let want: Vec<(String, bool, bool)> = [
+        ("snapshot_id", false, true),
+        ("seq", true, false),
+        ("unit_hash", true, false),
+    ]
+    .iter()
+    .map(|(n, nn, pk)| (n.to_string(), *nn, *pk))
+    .collect();
+    assert_eq!(cols, want);
+    assert!(Catalog::open(&path).is_ok());
+    assert!(Catalog::open_readonly(&path).is_ok());
 }

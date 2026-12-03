@@ -48,8 +48,9 @@ pub(super) struct Scanned {
     pub bytes_read: u64,
     /// `unit` rows inserted.
     pub units: u64,
-    /// `snapshot_record` units found only corrupt (hash, why), each once:
-    /// their snapshots are lost, and nothing else would say so.
+    /// `snapshot_record` and `label_record` units found only corrupt
+    /// (hash, why), each once: their snapshots or relabels are lost, and
+    /// nothing else would say so.
     pub lost_records: Vec<(Hash32, String)>,
     /// Damaged bytes that may have held data, by pack path and offset.
     pub unaccounted: Vec<UnaccountedRange>,
@@ -238,9 +239,15 @@ pub(super) fn scan(
             continue;
         }
         warnings.push(format!("{why}; no intact copy was found"));
-        if kind == UnitKind::SnapshotRecord && !scanned.lost_records.iter().any(|(h, _)| *h == hash)
-        {
-            scanned.lost_records.push((hash, why));
+        let what = match kind {
+            UnitKind::SnapshotRecord => "record unit",
+            UnitKind::LabelRecord => "label record unit",
+            _ => continue,
+        };
+        if !scanned.lost_records.iter().any(|(h, _)| *h == hash) {
+            scanned
+                .lost_records
+                .push((hash, format!("{what} is corrupt: {why}")));
         }
     }
     scanned.lost_records.sort();

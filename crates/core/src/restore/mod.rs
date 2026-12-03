@@ -192,7 +192,7 @@ pub fn run_with_probe(
 }
 
 /// The canonical parent of `dest` and the absolute destination path.
-fn locate(dest: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn locate(dest: &Path) -> Result<(PathBuf, PathBuf)> {
     let name = dest.file_name().ok_or_else(|| {
         Error::Preflight(vec![format!(
             "destination has no final name: {}",
@@ -208,14 +208,14 @@ fn locate(dest: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((parent, dest))
 }
 
-fn partial_path(dest: &Path, snapshot: Id) -> PathBuf {
+pub(crate) fn partial_path(dest: &Path, id: Id) -> PathBuf {
     let mut name = dest.as_os_str().to_os_string();
-    name.push(format!(".wmk-partial-{snapshot}"));
+    name.push(format!(".wmk-partial-{id}"));
     PathBuf::from(name)
 }
 
 /// Whether anything, a dangling symlink included, is at `p`.
-fn exists(p: &Path) -> Result<bool> {
+pub(crate) fn exists(p: &Path) -> Result<bool> {
     match fs::symlink_metadata(p) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -418,7 +418,7 @@ fn write_file(reader: &UnitReader, path: &Path, job: &FileJob) -> Result<()> {
     Ok(())
 }
 
-fn file_time(ns: i64) -> FileTime {
+pub(crate) fn file_time(ns: i64) -> FileTime {
     FileTime::from_unix_time(
         ns.div_euclid(1_000_000_000),
         ns.rem_euclid(1_000_000_000) as u32,
@@ -447,7 +447,7 @@ fn is_unsupported(e: &io::Error) -> bool {
 
 /// `rename(from, to)` that never replaces an existing `to`. Falls back to
 /// check-then-rename only where the filesystem lacks the no-replace form.
-fn rename_into_place(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_into_place(from: &Path, to: &Path) -> Result<()> {
     match rename_noreplace(from, to) {
         Ok(()) => Ok(()),
         Err(e) if is_unsupported(&e) || e.raw_os_error() == Some(libc::EINVAL) => {

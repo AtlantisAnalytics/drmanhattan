@@ -88,7 +88,7 @@ impl Config {
     /// at a level zstd accepts, and a pack size from `MIN_PACK_SIZE` to
     /// `MAX_PACK_SIZE`.
     pub fn validate(&self) -> Result<()> {
-        if !matches!(self.format_version, 1 | 2) {
+        if !matches!(self.format_version, 1..=3) {
             return Err(Error::Config(format!(
                 "unsupported format_version {}",
                 self.format_version

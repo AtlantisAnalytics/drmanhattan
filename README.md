@@ -67,7 +67,9 @@ machine-readable output.
 | Command | What it does |
 |---|---|
 | `wmk init <dir>` | Create a new repository |
-| `wmk ingest <dir>` | Snapshot a directory into the repository (`--workers N`; `--max-memory SIZE` caps buffered file data, default a quarter of RAM) |
+| `wmk ingest <dir>` | Snapshot a directory into the repository (`--workers N`; `--max-memory SIZE` caps buffered file data, default a quarter of RAM; `--labels PATTERN` labels files from folder names) |
+| `wmk label <snapshot>` | Replace a snapshot's labels (`--pattern PATTERN`, or `--clear`) |
+| `wmk export <dest>` | Write a new dataset from labelled files (`--label scheme=value`, repeatable; `--snapshot`, `--all-files`, `--workers N`) |
 | `wmk manifest <dir>` | Compute the manifest hash of a live directory |
 | `wmk restore <snapshot> <dest>` | Rebuild a snapshot byte-exact in a new directory (`--path`, `--hardlinks`, `--xattrs`) |
 | `wmk verify [snapshot]` | Check that stored data is intact (`--quick` skips decompression; `--workers N` sets worker threads, 0 = one per CPU) |
@@ -84,8 +86,130 @@ A snapshot is named by `latest`, its full UUID, or a prefix of at least
 8 hex characters.
 
 Exit codes: 0 success, 1 error, 2 verification failure or differences found
-(also: `restore` withheld damaged files, or `recover` found damage or lost
-snapshot records), 3 entries withheld by screening.
+(also: `restore` withheld damaged files, `recover` found damage or lost
+snapshot records, or `export` skipped files it could not read back intact),
+3 entries withheld by screening.
+
+## Labels and export
+
+### Labelling at ingest
+
+Folder-as-class datasets carry their labels in folder names. `--labels`
+turns those names into labels as the snapshot is taken:
+
+```sh
+wmk --repo r ingest data/ --labels '{class}/**'
+```
+
+A pattern matches the *folders* of each file's path inside the snapshot,
+one component at a time; the file name itself is never matched. `{name}`
+captures one folder name as label `name`, `*` skips one folder, any other
+component must match a folder name exactly, and a final `**` matches any
+depth below. So:
+
+| Pattern | File | Labels |
+|---|---|---|
+| `{class}` | `cat/0001.jpg` | `class=cat` |
+| `{class}` | `cat/sub/0002.jpg` | none (not directly in a class folder) |
+| `{class}/**` | `cat/sub/0002.jpg` | `class=cat` |
+| `{split}/{class}/**` | `train/cat/0001.jpg` | `split=train`, `class=cat` |
+
+Folders, symlinks, and files the pattern does not match get no labels. A
+captured folder name that is not valid UTF-8 is reported and left
+unlabelled. Labels change nothing about the stored data: every file is
+still stored and restored byte for byte.
+
+A repository moves to format version 3 the first time it holds labels;
+wmk 0.3 cannot open it. Repositories without labels stay at version 2.
+
+### `wmk label`
+
+```sh
+wmk --repo r label latest --pattern '{split}/{class}/**'
+wmk --repo r label latest --clear
+```
+
+`wmk label` replaces one snapshot's labels with those of a new pattern, or
+removes them with `--clear`. Each relabel is also written to the packs, so
+`wmk recover` brings back the latest labels, not the ones given at ingest.
+
+### `wmk export`
+
+```sh
+wmk --repo r export cats-and-dogs/ --label class=cat --label class=dog
+```
+
+`wmk export` gathers every file labelled with any of the `--label`
+selectors, across all complete and damaged snapshots (or only those named
+with `--snapshot`), and writes one copy of each distinct content:
+
+```
+cats-and-dogs/
+  cat/
+    0001.jpg
+    3fa9c2d1-0001.jpg
+  dog/
+    ...
+  labels.csv
+  export.json
+```
+
+- **Images only** by default: contents detected as JPEG, PNG, WebP, GIF,
+  AVIF or HEIC. `--all-files` keeps every format. OS trash (`.DS_Store`,
+  `._*`, `Thumbs.db`, `ehthumbs.db`, `desktop.ini`, and anything under
+  `.Spotlight-V100`, `.Trashes`, `.fseventsd` or `__MACOSX`) is never
+  exported.
+- **Folder and name:** a file goes in the folder of the first `--label` it
+  matches, under the name it had in the earliest snapshot that gave it that
+  label. Names are compared ignoring case and Unicode normalization, so the
+  export is the same on every filesystem; when two different files would
+  share a name, the later one gets the first 8 hex digits of its content
+  hash as a prefix.
+- **`labels.csv`** has the header `file,scheme,value,snapshot,dataset,original_path`
+  and one row for every label of every exported content, from every
+  snapshot in scope, including labels in other schemes. `dataset` is the
+  snapshot's note, or else its source folder. The rows are sorted, so the
+  same export of the same repository gives the same file.
+- **`export.json`** records the wmk version, the selectors, the snapshots
+  in scope and the counts, so the export can be repeated.
+
+Like restore, export checks every unit and every whole file against its
+BLAKE3 hash, builds everything in `<dest>.wmk-partial-<id>`, and renames it
+into place only at the end. The destination must not exist. A file whose
+content cannot be read back intact is left out and named in the report,
+its `labels.csv` rows keep an empty `file`, and the export exits with
+code 2.
+
+### Querying labels
+
+Labels live in the catalog's `label` table, one row per file and scheme,
+next to `entry` (one row per file, folder or symlink of each snapshot).
+Open the catalog read-only with any SQLite client, for example
+`sqlite3 -readonly r/catalog.sqlite`.
+
+All files labelled `class=cat`, in every snapshot:
+
+```sql
+SELECT hex(e.snapshot_id) AS snapshot,
+       CAST(e.path AS TEXT) AS path,
+       hex(e.content_hash) AS content
+FROM label l
+JOIN entry e ON e.id = l.entry_id
+WHERE l.scheme = 'class' AND l.value = 'cat';
+```
+
+Every label of one content, wherever it appears (use the hash that
+`wmk show` or `wmk find` prints):
+
+```sql
+SELECT hex(e.snapshot_id) AS snapshot,
+       CAST(e.path AS TEXT) AS path,
+       l.scheme, l.value
+FROM entry e
+JOIN label l ON l.entry_id = e.id
+WHERE e.content_hash = X'<64 hex digits>'
+ORDER BY snapshot, path, l.scheme;
+```
 
 ## v1 limits
 

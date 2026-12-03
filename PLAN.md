@@ -102,14 +102,31 @@ found 0 problems. Peak RSS stayed near 200 MB.
 0.3.0 is released (both crates, tag `v0.3.0`). Paused until the week of
 2026-11-30.
 
-- **Next session:** design combining two repositories into one (for
-  example, a repository moved or copied between machines). Known questions:
-  `screen_hit.id` is an integer key that two repositories will both use;
-  the same unit can be stored in both; snapshot and pack ids are UUIDs, so
-  they should not collide, but that needs checking. Start with a design
-  conversation; nothing is written yet.
+- **Update 2026-12-01: combining repositories is dropped.** The real need
+  is labelled datasets in plain folders on several machines, overlapping,
+  hundreds of GB to a few TB each, on 10GbE at most. Ingesting each folder
+  straight into one repository over the network already removes the
+  overlap, and wmk, not the network, is the limit. A `wmk import` (ingest
+  locally, copy only missing units) is worth building only if combining
+  becomes routine or a link is slow. Not yet measured: ingest of many
+  small files over NFS; the first real dataset ingest will show it.
+- **Labels and `wmk export`** (design approved 2026-12-01,
+  `docs/superpowers/specs/2026-12-01-labels-and-export-design.md`):
+  folder-pattern labels at ingest, `wmk label`, label records so relabels
+  survive `recover`, and an export that writes one copy of each image in
+  a class folder plus `labels.csv`. Format version 3. Implemented on
+  branch `feat/labels-export` (2026-12-01); release 0.4.0 pending (the
+  version bump comes with the release). Open items:
+  - The test `ingest::budget::tests::first_come_first_served` failed once
+    (a race after `drop(big)`); flaky, not yet fixed.
+  - Non-UTF-8 names in `labels.csv` are display-escaped, while the
+    exported file on disk keeps its raw bytes, so such a row does not
+    name its file byte for byte. Revisit after trying real exports.
+- **Later, a separate package:** a training-centric companion to wmk
+  (wmk stays focused on building datasets). Train/validation/test splits,
+  and split leakage between overlapping datasets, belong there.
 - **Then:** Plan 3 (large-file streaming, ingest-time screening, provenance,
-  `purge`), then Plan 4.
+  `purge`), then the rest of Plan 4 (Python contract, benchmarks).
 - **Recover, small:**
   - Done 2026-11-28: a sealed pack whose footer offset or magic is damaged
     is now a warning and exits 0. Damage to the footer's count field

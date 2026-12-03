@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::TreeBuilder;
+use common::{first_unit, flip, flip_unit, TreeBuilder};
 use drmanhattan_core::catalog::Catalog;
 use drmanhattan_core::compress::Compression;
 use drmanhattan_core::config::Config;
@@ -10,6 +10,7 @@ use drmanhattan_core::error::Error;
 use drmanhattan_core::ids::{Hash32, Id};
 use drmanhattan_core::ingest::record::record_chunks;
 use drmanhattan_core::ingest::{self, IngestOptions};
+use drmanhattan_core::labels::{self, LabelPattern, LabelRecord};
 use drmanhattan_core::manifest::{manifest_dir, ManifestOptions};
 use drmanhattan_core::pack::RECORD_HEADER_LEN;
 use drmanhattan_core::pack::{pack_path, PackReader, PackWriter, RecordHeader, UnitKind};
@@ -19,6 +20,7 @@ use drmanhattan_core::restore::{self, RestoreOptions};
 use drmanhattan_core::unitread::UnitReader;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{Rng, SeedableRng};
+use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -157,35 +159,6 @@ fn status(path: &Path, snapshot: Id) -> String {
             |r| r.get(0),
         )
         .unwrap()
-}
-
-/// XOR one byte of the pack file holding `pack` at `offset`.
-fn flip(repo: &Repo, pack: Id, offset: u64) {
-    let path = pack_path(&repo.packs_dir(), pack);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    let mut bytes = fs::read(&path).unwrap();
-    bytes[offset as usize] ^= 0x01;
-    fs::write(&path, &bytes).unwrap();
-}
-
-/// XOR a payload byte of the unit `hash`.
-fn flip_unit(repo: &Repo, hash: &Hash32) {
-    let u = catalog(repo).unit(hash).unwrap();
-    flip(
-        repo,
-        u.pack_id,
-        (u.pack_offset as usize + RECORD_HEADER_LEN + 3) as u64,
-    );
-}
-
-fn first_unit(repo: &Repo, snapshot: Id, path: &[u8]) -> Hash32 {
-    let cat = catalog(repo);
-    let content = cat
-        .entry_by_path(snapshot, path)
-        .unwrap()
-        .content_hash
-        .unwrap();
-    cat.content_units(&content).unwrap()[0].hash
 }
 
 #[test]
@@ -1510,4 +1483,356 @@ fn image_whose_head_spans_units_is_measured() {
         assert_eq!(table_rows(&orig, media).len(), 2, "jpeg and png measured");
         assert_eq!(table_rows(&dest, media), table_rows(&orig, media));
     }
+}
+
+// ---- labels ----
+
+fn label_tree(src: &Path) {
+    TreeBuilder::new(src)
+        .file(b"cat/a.jpg", b"aaa")
+        .file(b"cat/sub/b.jpg", b"bbb")
+        .file(b"dog/c.jpg", b"ccc")
+        .file(b"README.txt", b"readme");
+}
+
+fn ingest_labelled(repo: &Repo, src: &Path, pattern: &str) -> Id {
+    let opts = IngestOptions {
+        workers: 2,
+        labels: Some(LabelPattern::parse(pattern).unwrap()),
+        ..IngestOptions::default()
+    };
+    ingest::run(repo, src, &opts).unwrap().snapshot
+}
+
+/// `(entry_id, scheme, value)` of every `label` row, by entry and scheme.
+fn label_rows(path: &Path) -> Vec<Vec<String>> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT entry_id, scheme, value FROM label ORDER BY entry_id, scheme")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(vec![
+                format!("{:?}", r.get::<_, Vec<u8>>(0)?),
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ])
+        })
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+fn format_version(repo: &Repo) -> u32 {
+    Repo::open(&repo.root).unwrap().config.format_version
+}
+
+/// `(seq, unit_hash)` of the snapshot's `label_record` row.
+fn label_record_row(path: &Path, snapshot: Id) -> Option<(i64, Vec<u8>)> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT seq, unit_hash FROM label_record WHERE snapshot_id = ?1",
+            [snapshot.as_bytes().to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn record(snapshot: Id, seq: i64, pattern: Option<&str>, written_at: i64) -> LabelRecord {
+    LabelRecord {
+        snapshot_id: snapshot,
+        seq,
+        label_pattern: pattern.map(str::to_string),
+        written_at,
+    }
+}
+
+#[test]
+fn recover_keeps_ingest_labels() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    ingest_labelled(&repo, &src, "{class}/**");
+    // An unlabelled snapshot beside it stays unlabelled.
+    ingest(&repo, &src);
+    let orig = repo.catalog_path();
+    let want = label_rows(&orig);
+    assert_eq!(want.len(), 3, "{want:?}");
+    let snapshots = table_rows(&orig, "SELECT * FROM snapshot");
+    assert_eq!(format_version(&repo), 3);
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(label_rows(&repo.catalog_path()), want);
+    assert_eq!(
+        table_rows(&repo.catalog_path(), "SELECT * FROM snapshot"),
+        snapshots
+    );
+    assert!(table_rows(&repo.catalog_path(), "SELECT * FROM label_record").is_empty());
+    assert_eq!(user_version(&repo.catalog_path()), 3);
+    assert_eq!(format_version(&repo), 3);
+}
+
+#[test]
+fn recover_keeps_relabel() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let relabel = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    let orig = repo.catalog_path();
+    let want = label_rows(&orig);
+    assert_eq!(want.len(), 3, "{want:?}");
+    assert!(want.iter().all(|r| r[1] == "a"), "{want:?}");
+    let snapshots = table_rows(&orig, "SELECT * FROM snapshot");
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let rebuilt = repo.catalog_path();
+    assert_eq!(label_rows(&rebuilt), want);
+    assert_eq!(table_rows(&rebuilt, "SELECT * FROM snapshot"), snapshots);
+    assert_eq!(
+        label_record_row(&rebuilt, s),
+        Some((1, relabel.unit.0.to_vec()))
+    );
+    assert_eq!(format_version(&repo), 3);
+
+    // A relabel after recover continues the sequence.
+    let next = labels::relabel(&repo, s, None).unwrap();
+    assert_eq!(next.seq, 2);
+}
+
+/// The unit hash `rec` gets when written.
+fn record_hash(rec: &LabelRecord) -> Hash32 {
+    Hash32::of(&rec.encode().unwrap())
+}
+
+/// `rec` with the first `written_at` at or after its own whose unit hash
+/// satisfies `want`, so a test can set the hash order against the order
+/// it checks.
+fn with_hash(mut rec: LabelRecord, want: impl Fn(Hash32) -> bool) -> LabelRecord {
+    while !want(record_hash(&rec)) {
+        rec.written_at += 1;
+    }
+    rec
+}
+
+/// After recover, the snapshot's label record row is `(seq, unit)`, every
+/// label row has `scheme`, and a "share seq" warning was given iff `tie`.
+fn assert_label_winner(repo: &Repo, s: Id, seq: i64, unit: Hash32, scheme: &str, tie: bool) {
+    let report = recover::run(repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    let tied = report
+        .warnings
+        .iter()
+        .any(|w| w.contains(&format!("share seq {seq}")));
+    assert_eq!(tied, tie, "{:?}", report.warnings);
+    let rows = label_rows(&repo.catalog_path());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == scheme), "{rows:?}");
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((seq, unit.0.to_vec()))
+    );
+}
+
+/// Review focus 1: a relabel crashed after its pack write and before its
+/// catalog commit, so the next relabel reused its `seq`. The real relabel
+/// is the later one and wins.
+#[test]
+fn recover_label_seq_tie_after_crash_prefers_the_next_relabel() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let orphan = record(s, 1, Some("{x}/**"), now - 1_000_000_000);
+    labels::__write_record_for_test(&repo, orphan).unwrap();
+    let real = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    assert_eq!(real.seq, 1, "the catalog never counted the orphan");
+    assert_label_winner(&repo, s, 1, real.unit, "a", true);
+}
+
+/// The later `written_at` wins a `seq` tie even when its unit hash is the
+/// smaller, so the hash order alone would pick the other.
+#[test]
+fn recover_label_seq_tie_written_at_beats_unit_hash() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let earlier = record(s, 1, Some("{x}/**"), 100);
+    let earlier_hash = record_hash(&earlier);
+    let later = with_hash(record(s, 1, Some("{a}/**"), 200), |h| h < earlier_hash);
+    assert!(later.written_at > earlier.written_at);
+    assert_eq!(
+        labels::__write_record_for_test(&repo, earlier).unwrap(),
+        earlier_hash
+    );
+    let later_hash = labels::__write_record_for_test(&repo, later).unwrap();
+    assert!(later_hash < earlier_hash);
+    assert_label_winner(&repo, s, 1, later_hash, "a", true);
+}
+
+/// A higher `seq` wins over a later `written_at` (and a larger unit hash).
+#[test]
+fn recover_label_higher_seq_beats_later_written_at() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let higher = record(s, 2, Some("{a}/**"), 100);
+    let higher_hash = record_hash(&higher);
+    let lower = with_hash(record(s, 1, Some("{x}/**"), 200), |h| h > higher_hash);
+    labels::__write_record_for_test(&repo, lower).unwrap();
+    assert_eq!(
+        labels::__write_record_for_test(&repo, higher).unwrap(),
+        higher_hash
+    );
+    assert_label_winner(&repo, s, 2, higher_hash, "a", false);
+}
+
+#[test]
+fn recover_label_seq_tie_prefers_later_written_at() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    labels::__write_record_for_test(&repo, record(s, 1, Some("{x}/**"), 100)).unwrap();
+    let later = labels::__write_record_for_test(&repo, record(s, 1, Some("{a}/**"), 200)).unwrap();
+    assert_eq!(
+        format_version(&repo),
+        2,
+        "the seam touches no catalog or wmk.toml"
+    );
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert!(
+        report.warnings.iter().any(|w| w.contains("share seq 1")),
+        "{:?}",
+        report.warnings
+    );
+    let rows = label_rows(&repo.catalog_path());
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == "a"), "{rows:?}");
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((1, later.0.to_vec()))
+    );
+    assert_eq!(user_version(&repo.catalog_path()), 3);
+    assert_eq!(format_version(&repo), 3);
+}
+
+#[test]
+fn recover_warns_on_orphan_label_record() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest(&repo, &src);
+    let orphan = Id::new_v7();
+    let unit =
+        labels::__write_record_for_test(&repo, record(orphan, 1, Some("{a}/**"), 100)).unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    assert_eq!(
+        report.warnings,
+        vec![format!(
+            "label record {unit}: snapshot {orphan} was not recovered"
+        )]
+    );
+    assert!(label_rows(&repo.catalog_path()).is_empty());
+    assert_eq!(label_record_row(&repo.catalog_path(), s), None);
+    // The rebuilt catalog still holds a label record unit.
+    assert_eq!(format_version(&repo), 3);
+}
+
+/// The one lost record in `report`, which must be a label record.
+fn lost_label_record(report: &RecoverReport) -> (Hash32, Option<Id>, String) {
+    assert!(!report.intact(), "{report:#?}");
+    assert_eq!(report.lost.len(), 1, "{:#?}", report.lost);
+    let l = &report.lost[0];
+    assert!(l.why.starts_with("label record"), "{l:?}");
+    (l.unit, l.snapshot, l.why.clone())
+}
+
+/// A record recover cannot use is lost (recover exits 2), and the next one
+/// down applies.
+#[test]
+fn recover_reports_label_record_with_unusable_pattern_lost() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let good = labels::__write_record_for_test(&repo, record(s, 1, Some("{a}/**"), 100)).unwrap();
+    let bad =
+        labels::__write_record_for_test(&repo, record(s, 2, Some("no-capture/**"), 200)).unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    let (unit, snapshot, why) = lost_label_record(&report);
+    assert_eq!((unit, snapshot), (bad, Some(s)));
+    assert!(why.contains("no-capture/**"), "{why}");
+    let rows = label_rows(&repo.catalog_path());
+    assert!(
+        !rows.is_empty() && rows.iter().all(|r| r[1] == "a"),
+        "{rows:?}"
+    );
+    assert_eq!(
+        label_record_row(&repo.catalog_path(), s),
+        Some((1, good.0.to_vec()))
+    );
+}
+
+/// An intact `label_record` unit whose payload is not a label record is
+/// lost; which snapshot it was for is unknown.
+#[test]
+fn recover_reports_undecodable_label_record_lost() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let want = label_rows(&repo.catalog_path());
+    let raw = b"not a label record".to_vec();
+    let header = RecordHeader {
+        kind: UnitKind::LabelRecord,
+        compression: Compression::None,
+        unit_hash: Hash32::of(&raw),
+        raw_len: raw.len() as u64,
+        stored_len: raw.len() as u64,
+    };
+    let mut w = PackWriter::create(&repo.packs_dir(), Id::new_v7()).unwrap();
+    w.append(&header, &raw).unwrap();
+    w.seal().unwrap();
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    let (unit, snapshot, _) = lost_label_record(&report);
+    assert_eq!((unit, snapshot), (header.unit_hash, None));
+    // The snapshot keeps the labels of its own pattern.
+    assert_eq!(label_rows(&repo.catalog_path()), want);
+}
+
+/// A label record with no intact copy is lost too, not just a warning: the
+/// relabel it held is gone.
+#[test]
+fn recover_reports_corrupt_label_record_lost() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    let s = ingest_labelled(&repo, &src, "{class}/**");
+    let rep = labels::relabel(&repo, s, Some(&LabelPattern::parse("{a}/**").unwrap())).unwrap();
+    flip_unit(&repo, &rep.unit);
+
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert_eq!(report.snapshots, vec![s]);
+    let (unit, _, _) = lost_label_record(&report);
+    assert_eq!(unit, rep.unit);
+}
+
+#[test]
+fn recover_unlabelled_repo_stays_v2() {
+    let (_tmp, repo, src) = setup();
+    label_tree(&src);
+    ingest(&repo, &src);
+    let report = recover::run(&repo, &RecoverOptions::default()).unwrap();
+    assert!(report.intact(), "{report:#?}");
+    assert_eq!(user_version(&repo.catalog_path()), 2);
+    assert_eq!(format_version(&repo), 2);
 }

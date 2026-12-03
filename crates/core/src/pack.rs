@@ -43,6 +43,7 @@ pub enum UnitKind {
     RawChunk = 0,
     SnapshotRecord = 1,
     PurgeRecord = 2,
+    LabelRecord = 3,
 }
 
 impl UnitKind {
@@ -51,6 +52,7 @@ impl UnitKind {
             UnitKind::RawChunk => "raw_chunk",
             UnitKind::SnapshotRecord => "snapshot_record",
             UnitKind::PurgeRecord => "purge_record",
+            UnitKind::LabelRecord => "label_record",
         }
     }
 
@@ -59,6 +61,7 @@ impl UnitKind {
             "raw_chunk" => Some(UnitKind::RawChunk),
             "snapshot_record" => Some(UnitKind::SnapshotRecord),
             "purge_record" => Some(UnitKind::PurgeRecord),
+            "label_record" => Some(UnitKind::LabelRecord),
             _ => None,
         }
     }
@@ -68,6 +71,7 @@ impl UnitKind {
             0 => Some(UnitKind::RawChunk),
             1 => Some(UnitKind::SnapshotRecord),
             2 => Some(UnitKind::PurgeRecord),
+            3 => Some(UnitKind::LabelRecord),
             _ => None,
         }
     }

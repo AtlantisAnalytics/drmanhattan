@@ -18,6 +18,23 @@ fn help_first_line() {
     ));
 }
 
+/// `wmk --help` lists `label` right after `ingest`, which makes the
+/// snapshots it relabels.
+#[test]
+fn help_lists_label_after_ingest() {
+    let out = wmk().arg("--help").output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    let commands: Vec<&str> = help
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    let at = |name: &str| commands.iter().position(|c| *c == name);
+    assert_eq!(at("label").map(|i| i - 1), at("ingest"), "{commands:?}");
+}
+
 #[test]
 fn init_then_init_fails() {
     let tmp = tempfile::tempdir().unwrap();
@@ -327,4 +344,211 @@ fn hostile_paths_are_escaped_in_error_text() {
     assert!(stderr.contains(HOSTILE_SHOWN), "{stderr:?}");
     assert!(!stderr.contains('\x1b'), "raw ESC in {stderr:?}");
     assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+}
+
+// ---- labels ----
+
+fn label_src(tmp: &Path) -> std::path::PathBuf {
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("cat/sub")).unwrap();
+    std::fs::create_dir_all(src.join("dog")).unwrap();
+    std::fs::write(src.join("cat/a.jpg"), b"aaa").unwrap();
+    std::fs::write(src.join("cat/sub/b.jpg"), b"bbb").unwrap();
+    std::fs::write(src.join("dog/c.jpg"), b"ccc").unwrap();
+    std::fs::write(src.join("README.txt"), b"readme").unwrap();
+    src
+}
+
+#[test]
+fn ingest_labels_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    let v = run_json(
+        &repo,
+        &["ingest", src.to_str().unwrap(), "--labels", "{class}/**"],
+    );
+    assert_eq!(v["labelled_files"], 3);
+    assert_eq!(v["label_not_utf8"], serde_json::json!([]));
+}
+
+#[test]
+fn ingest_rejects_bad_pattern() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("ingest")
+        .arg(&src)
+        .arg("--labels")
+        .arg("**/{x}")
+        .assert()
+        .code(1);
+    let v = run_json(&repo, &["ls"]);
+    assert_eq!(v.as_array().map(|a| a.len()), Some(0), "{v}");
+    // Refused before the repository moved to format version 3.
+    let toml = std::fs::read_to_string(repo.join("wmk.toml")).unwrap();
+    assert!(toml.contains("format_version = 2"), "{toml}");
+}
+
+#[test]
+fn label_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(&repo, &["ingest", src.to_str().unwrap()]);
+    let v = run_json(&repo, &["label", "latest", "--pattern", "{class}/**"]);
+    assert_eq!(v["seq"], 1);
+    assert_eq!(v["labelled_files"], 3);
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .args(["label", "latest"])
+        .assert()
+        .code(2);
+    let v = run_json(&repo, &["label", "latest", "--clear"]);
+    assert_eq!(v["seq"], 2);
+}
+
+/// A label record recover cannot use is a lost record: exit 2, and the
+/// human output names it as a label record.
+#[test]
+fn recover_reports_lost_label_record() {
+    use drmanhattan_core::ids::{Hash32, Id};
+    use drmanhattan_core::pack::{pack_path, RECORD_HEADER_LEN};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("r");
+    let src = label_src(tmp.path());
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(&repo, &["ingest", src.to_str().unwrap()]);
+    let v = run_json(&repo, &["label", "latest", "--pattern", "{class}/**"]);
+    let unit = Hash32::from_hex(v["unit"].as_str().unwrap()).unwrap();
+    let (pack, offset): (Vec<u8>, i64) = rusqlite::Connection::open(repo.join("catalog.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT pack_id, pack_offset FROM unit WHERE hash = ?1",
+            [unit.0.to_vec()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let pack = pack_path(
+        &repo.join("packs"),
+        Id::from_bytes(pack.try_into().unwrap()),
+    );
+    let mut perms = std::fs::metadata(&pack).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+    std::fs::set_permissions(&pack, perms).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[offset as usize + RECORD_HEADER_LEN + 3] ^= 1;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("recover")
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains(format!(
+            "lost label record {}",
+            unit.to_hex()
+        )));
+}
+
+// ---- export ----
+
+/// A minimal JPEG start followed by `tag`, so it sniffs as `jpeg`.
+fn jpeg(tag: &str) -> Vec<u8> {
+    let mut b = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    b.extend_from_slice(b"JFIF\0");
+    b.extend_from_slice(tag.as_bytes());
+    b
+}
+
+/// A repository with one snapshot of `cat/a.jpg` and `cat/b.jpg`, labelled
+/// by `{class}/**`.
+fn export_repo(tmp: &Path) -> std::path::PathBuf {
+    let repo = tmp.join("r");
+    let src = tmp.join("src");
+    std::fs::create_dir_all(src.join("cat")).unwrap();
+    std::fs::write(src.join("cat/a.jpg"), jpeg("a")).unwrap();
+    std::fs::write(src.join("cat/b.jpg"), jpeg("b")).unwrap();
+    wmk().arg("init").arg(&repo).assert().success();
+    run_json(
+        &repo,
+        &["ingest", src.to_str().unwrap(), "--labels", "{class}/**"],
+    );
+    repo
+}
+
+#[test]
+fn export_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = export_repo(tmp.path());
+    let dest = tmp.path().join("out");
+    let v = run_json(
+        &repo,
+        &["export", dest.to_str().unwrap(), "--label", "class=cat"],
+    );
+    assert_eq!(v["files"], 2);
+    assert_eq!(v["label_lines"], 2);
+    assert_eq!(v["unreadable"], serde_json::json!([]));
+    assert_eq!(std::fs::read(dest.join("cat/a.jpg")).unwrap(), jpeg("a"));
+    // The destination now exists, so a second export is refused.
+    wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .args(["export", dest.to_str().unwrap(), "--label", "class=cat"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("destination exists"));
+}
+
+#[test]
+fn export_exit_2_on_unreadable() {
+    use drmanhattan_core::catalog::Catalog;
+    use drmanhattan_core::pack::{pack_path, RECORD_HEADER_LEN};
+    use drmanhattan_core::repo::Repo;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = export_repo(tmp.path());
+    // Flip a payload byte of `cat/a.jpg`'s only unit.
+    let r = Repo::open(&repo).unwrap();
+    let cat = Catalog::open_readonly(&r.catalog_path()).unwrap();
+    let snap = cat.resolve_snapshot("latest").unwrap();
+    let content = cat
+        .entry_by_path(snap, b"cat/a.jpg")
+        .unwrap()
+        .content_hash
+        .unwrap();
+    let unit = &cat.content_units(&content).unwrap()[0];
+    let pack = pack_path(&r.packs_dir(), unit.pack_id);
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut bytes = std::fs::read(&pack).unwrap();
+    bytes[unit.pack_offset as usize + RECORD_HEADER_LEN + 3] ^= 0x01;
+    std::fs::write(&pack, &bytes).unwrap();
+
+    let dest = tmp.path().join("out");
+    let out = wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--json")
+        .args(["export", dest.to_str().unwrap(), "--label", "class=cat"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"], 1);
+    assert_eq!(v["unreadable"][0]["path"], "cat/a.jpg");
+    assert!(dest.join("cat/b.jpg").is_file());
+    assert!(!dest.join("cat/a.jpg").exists());
 }

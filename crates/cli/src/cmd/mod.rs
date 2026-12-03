@@ -1,8 +1,10 @@
 pub mod cat;
 pub mod diff;
+pub mod export;
 pub mod find;
 pub mod ingest;
 pub mod init;
+pub mod label;
 pub mod ls;
 pub mod manifest;
 pub mod recover;

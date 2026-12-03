@@ -27,10 +27,14 @@ pub enum Command {
     Init(cmd::init::InitArgs),
     /// Snapshot a directory into the repository
     Ingest(cmd::ingest::IngestArgs),
+    /// Replace a snapshot's labels
+    Label(cmd::label::LabelArgs),
     /// Compute the manifest hash of a live directory
     Manifest(cmd::manifest::ManifestArgs),
     /// Rebuild a snapshot byte-exact in a new directory
     Restore(cmd::restore::RestoreArgs),
+    /// Write a new dataset from labelled files
+    Export(cmd::export::ExportArgs),
     /// Rebuild the catalog from the pack files
     Recover(cmd::recover::RecoverArgs),
     /// Check that stored data is intact
@@ -79,14 +83,32 @@ impl std::fmt::Display for DiffFound {
 
 impl std::error::Error for DiffFound {}
 
-/// Map an error to a process exit code: 2 for verification failure or
-/// differences found, otherwise 1. (3, entries withheld, is a success-path code.)
+/// `export` skipped contents it could not read back intact (exit code 2).
+#[derive(Debug)]
+pub struct ExportIncomplete(pub usize);
+
+impl std::fmt::Display for ExportIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "export incomplete: {} file(s) could not be read back intact",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ExportIncomplete {}
+
+/// Map an error to a process exit code: 2 for verification failure,
+/// differences found or an incomplete export, otherwise 1. (3, entries
+/// withheld, is a success-path code.)
 pub fn exit_code(err: &anyhow::Error) -> i32 {
     let damaged = matches!(
         err.downcast_ref::<drmanhattan_core::error::Error>(),
         Some(drmanhattan_core::error::Error::Damaged { .. })
     );
-    if damaged || err.is::<VerifyFailed>() || err.is::<DiffFound>() {
+    if damaged || err.is::<VerifyFailed>() || err.is::<DiffFound>() || err.is::<ExportIncomplete>()
+    {
         2
     } else {
         1
@@ -101,8 +123,10 @@ fn main() {
     let result = match &cli.command {
         Command::Init(args) => cmd::init::run(&cli, args).map(|()| 0),
         Command::Ingest(args) => cmd::ingest::run(&cli, args),
+        Command::Label(args) => cmd::label::run(&cli, args).map(|()| 0),
         Command::Manifest(args) => cmd::manifest::run(&cli, args).map(|()| 0),
         Command::Restore(args) => cmd::restore::run(&cli, args),
+        Command::Export(args) => cmd::export::run(&cli, args),
         Command::Recover(args) => cmd::recover::run(&cli, args),
         Command::Verify(args) => cmd::verify::run(&cli, args),
         Command::Diff(args) => cmd::diff::run(&cli, args),

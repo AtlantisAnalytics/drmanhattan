@@ -52,6 +52,19 @@ impl Repo {
         })
     }
 
+    /// Move the repository to format version 3, which holds labels. The
+    /// order matters: `wmk.toml` first, so an older wmk refuses the
+    /// repository before any version 3 data exists, then the catalog.
+    /// Idempotent. Takes `&self`: nothing reads the in-memory version.
+    pub fn ensure_format_v3(&self, cat: &Catalog) -> Result<()> {
+        if self.config.format_version < 3 {
+            let mut config = self.config.clone();
+            config.format_version = 3;
+            config.save(&self.root.join(CONFIG_FILE))?;
+        }
+        cat.upgrade_to_v3()
+    }
+
     pub fn open(root: &Path) -> Result<Repo> {
         let cfg_path = root.join(CONFIG_FILE);
         if !cfg_path.is_file() {

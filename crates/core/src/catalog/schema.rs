@@ -4,7 +4,7 @@
 /// The version new catalogs are created at.
 pub const USER_VERSION: i64 = 2;
 /// Versions this build opens; an existing catalog keeps its version.
-pub const SUPPORTED_VERSIONS: [i64; 2] = [1, 2];
+pub const SUPPORTED_VERSIONS: [i64; 3] = [1, 2, 3];
 
 /// The catalog's indexes, kept apart from the tables so that
 /// `Catalog::open` can add any that an older catalog lacks. Every statement
@@ -27,6 +27,17 @@ CREATE INDEX IF NOT EXISTS media_phash ON media(phash);
 
 /// The indexes alone; [`SCHEMA_SQL`] includes them.
 pub const INDEX_SQL: &str = index_sql!();
+
+/// Upgrades a version 1 or 2 catalog to version 3: each snapshot's latest
+/// label record. Run in one transaction by `Catalog::upgrade_to_v3`.
+pub const V3_SQL: &str = "
+CREATE TABLE IF NOT EXISTS label_record(
+  snapshot_id BLOB PRIMARY KEY REFERENCES snapshot(id),
+  seq INTEGER NOT NULL,
+  unit_hash BLOB NOT NULL
+);
+PRAGMA user_version = 3;
+";
 
 pub const SCHEMA_SQL: &str = concat!(
     "

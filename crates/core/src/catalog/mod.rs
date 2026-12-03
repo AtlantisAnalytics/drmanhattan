@@ -255,7 +255,30 @@ impl Catalog {
         Ok(cat)
     }
 
-    fn user_version(&self) -> Result<i64> {
+    /// Move the catalog to version 3 (adds `label_record`). Idempotent; the
+    /// write lock is taken only when the catalog is below version 3.
+    pub fn upgrade_to_v3(&self) -> Result<()> {
+        if self.user_version()? >= 3 {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let run = (|| -> Result<()> {
+            // Another writer may have upgraded while this one waited.
+            if self.user_version()? < 3 {
+                self.conn.execute_batch(schema::V3_SQL)?;
+            }
+            Ok(())
+        })();
+        match run {
+            Ok(()) => Ok(self.conn.execute_batch("COMMIT")?),
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn user_version(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
