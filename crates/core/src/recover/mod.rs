@@ -38,6 +38,7 @@ use crate::ingest::record::{record_snapshot_id, stream_record, RecordItem};
 use crate::labels::{replace_labels_in, LabelPattern, LabelRecord};
 use crate::manifest::{manifest_snapshot, ManifestOptions};
 use crate::model::{ContentRow, UnitRow};
+use crate::pack::UnitKind;
 use crate::repo::Repo;
 use crate::sniff::{image_dims, Format, SNIFF_LEN};
 use crate::unitread::UnitReader;
@@ -64,12 +65,13 @@ pub struct DamagedSnapshot {
 }
 
 /// A `snapshot_record` unit whose snapshot could not be rebuilt, or a
-/// `label_record` unit recover could not use (its `why` then starts with
-/// "label record").
+/// `label_record` unit recover could not use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LostRecord {
     pub unit: Hash32,
+    /// `UnitKind::SnapshotRecord` or `UnitKind::LabelRecord`.
+    pub kind: UnitKind,
     /// The snapshot, when the record's index unit names it.
     pub snapshot: Option<Id>,
     pub why: String,
@@ -213,9 +215,10 @@ fn build_with(
     report.bytes_read = scanned.bytes_read;
     report.unaccounted = scanned.unaccounted;
     report.torn_tails = scanned.torn_tails;
-    for (unit, why) in scanned.lost_records {
+    for (unit, kind, why) in scanned.lost_records {
         report.lost.push(LostRecord {
             unit,
+            kind,
             snapshot: None,
             why,
         });
@@ -683,6 +686,7 @@ fn replay(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => report.lost.push(LostRecord {
                 unit,
+                kind: UnitKind::SnapshotRecord,
                 snapshot: None,
                 why: why(e),
             }),
@@ -693,6 +697,7 @@ fn replay(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
             for unit in &units {
                 report.lost.push(LostRecord {
                     unit: *unit,
+                    kind: UnitKind::SnapshotRecord,
                     snapshot: Some(id),
                     why: format!(
                         "snapshot {id} has {} different records; none is used",
@@ -707,6 +712,7 @@ fn replay(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
             Err(e) if fatal(&e) => return Err(e),
             Err(e) => report.lost.push(LostRecord {
                 unit: units[0],
+                kind: UnitKind::SnapshotRecord,
                 snapshot: Some(id),
                 why: why(e),
             }),
@@ -814,6 +820,7 @@ fn labels(reader: &UnitReader, cat: &Catalog, report: &mut RecoverReport) -> Res
             // warning, so recover does not report the repository intact.
             Err((snapshot, why)) => report.lost.push(LostRecord {
                 unit: *unit,
+                kind: UnitKind::LabelRecord,
                 snapshot,
                 why,
             }),

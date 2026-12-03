@@ -457,6 +457,19 @@ fn recover_reports_lost_label_record() {
             "lost label record {}",
             unit.to_hex()
         )));
+    let out = wmk()
+        .arg("--repo")
+        .arg(&repo)
+        .arg("--json")
+        .arg("recover")
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["lost"][0]["kind"], "label_record", "{v}");
+    assert_eq!(v["lost"][0]["unit"], unit.to_hex(), "{v}");
 }
 
 // ---- export ----

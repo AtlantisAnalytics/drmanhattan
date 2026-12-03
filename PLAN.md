@@ -114,9 +114,10 @@ found 0 problems. Peak RSS stayed near 200 MB.
   `docs/superpowers/specs/2026-12-01-labels-and-export-design.md`):
   folder-pattern labels at ingest, `wmk label`, label records so relabels
   survive `recover`, and an export that writes one copy of each image in
-  a class folder plus `labels.csv`. Format version 3. Implemented on
-  branch `feat/labels-export` (2026-12-01); release 0.4.0 pending (the
-  version bump comes with the release). Open items:
+  a class folder plus `labels.csv`. Format version 3. Merged 2026-12-02
+  (#13); release 0.4.0 pending (the version bump comes with the release).
+  Done 2026-12-02: each lost record in `recover --json` has a typed
+  `kind` (`snapshot_record` or `label_record`). Open items:
   - The test `ingest::budget::tests::first_come_first_served` failed once
     (a race after `drop(big)`); flaky, not yet fixed.
   - Non-UTF-8 names in `labels.csv` are display-escaped, while the

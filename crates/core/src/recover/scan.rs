@@ -51,7 +51,7 @@ pub(super) struct Scanned {
     /// `snapshot_record` and `label_record` units found only corrupt
     /// (hash, why), each once: their snapshots or relabels are lost, and
     /// nothing else would say so.
-    pub lost_records: Vec<(Hash32, String)>,
+    pub lost_records: Vec<(Hash32, UnitKind, String)>,
     /// Damaged bytes that may have held data, by pack path and offset.
     pub unaccounted: Vec<UnaccountedRange>,
     /// Unfinished writes ignored at the end of unsealed packs, likewise.
@@ -244,13 +244,14 @@ pub(super) fn scan(
             UnitKind::LabelRecord => "label record unit",
             _ => continue,
         };
-        if !scanned.lost_records.iter().any(|(h, _)| *h == hash) {
+        if !scanned.lost_records.iter().any(|(h, _, _)| *h == hash) {
             scanned
                 .lost_records
-                .push((hash, format!("{what} is corrupt: {why}")));
+                .push((hash, kind, format!("{what} is corrupt: {why}")));
         }
     }
-    scanned.lost_records.sort();
+    // Hashes are unique here, so this order is total.
+    scanned.lost_records.sort_by_key(|(h, _, _)| *h);
     scanned
         .unaccounted
         .sort_by(|a, b| (&a.pack, a.start).cmp(&(&b.pack, b.start)));

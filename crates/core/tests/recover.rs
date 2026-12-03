@@ -374,6 +374,7 @@ fn flipped_record_byte_loses_that_snapshot_only() {
     assert_eq!(report.lost.len(), 1, "{:?}", report.lost);
     assert_eq!(report.lost[0].snapshot, Some(s2));
     assert_eq!(report.lost[0].unit, record);
+    assert_eq!(report.lost[0].kind, UnitKind::SnapshotRecord);
     assert!(report.damaged.is_empty(), "{:?}", report.damaged);
     let mut ids = vec![s1, s3];
     ids.sort();
@@ -738,6 +739,7 @@ fn corrupt_record_unit_is_reported_lost() {
     assert_eq!(report.lost.len(), 1, "{:?}", report.lost);
     assert_eq!(report.lost[0].unit, record);
     assert_eq!(report.lost[0].snapshot, None);
+    assert_eq!(report.lost[0].kind, UnitKind::SnapshotRecord);
     assert_eq!(report.snapshots, vec![s2]);
 }
 
@@ -1752,7 +1754,7 @@ fn lost_label_record(report: &RecoverReport) -> (Hash32, Option<Id>, String) {
     assert!(!report.intact(), "{report:#?}");
     assert_eq!(report.lost.len(), 1, "{:#?}", report.lost);
     let l = &report.lost[0];
-    assert!(l.why.starts_with("label record"), "{l:?}");
+    assert_eq!(l.kind, UnitKind::LabelRecord, "{l:?}");
     (l.unit, l.snapshot, l.why.clone())
 }
 

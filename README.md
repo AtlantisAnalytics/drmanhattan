@@ -73,7 +73,7 @@ machine-readable output.
 | `wmk manifest <dir>` | Compute the manifest hash of a live directory |
 | `wmk restore <snapshot> <dest>` | Rebuild a snapshot byte-exact in a new directory (`--path`, `--hardlinks`, `--xattrs`) |
 | `wmk verify [snapshot]` | Check that stored data is intact (`--quick` skips decompression; `--workers N` sets worker threads, 0 = one per CPU) |
-| `wmk recover` | Rebuild the catalog from the pack files (`--workers N`); the old catalog is kept beside the new one. Exit 2 if any file or snapshot record is damaged |
+| `wmk recover` | Rebuild the catalog from the pack files (`--workers N`); the old catalog is kept beside the new one. Exit 2 if any file, snapshot record or label record is damaged |
 | `wmk diff <snapshot> <dir>` | Show path-level differences between a snapshot and a live directory |
 | `wmk ls` | List snapshots |
 | `wmk show <snapshot> [path]` | Browse a snapshot's tree |
@@ -87,7 +87,7 @@ A snapshot is named by `latest`, its full UUID, or a prefix of at least
 
 Exit codes: 0 success, 1 error, 2 verification failure or differences found
 (also: `restore` withheld damaged files, `recover` found damage or lost
-snapshot records, or `export` skipped files it could not read back intact),
+snapshot or label records, or `export` skipped files it could not read back intact),
 3 entries withheld by screening.
 
 ## Labels and export
@@ -236,7 +236,9 @@ from an unfinished write, so without them, data lost from a pack can be
 reported as a harmless torn tail. Each is about the size of the catalog.
 
 `wmk recover` upgrades a repository to format version 2, which wmk 0.2
-cannot open.
+cannot open, or to version 3 if it holds labels, which wmk 0.3 cannot
+open. In `recover --json`, each `lost` entry has a `kind`:
+`snapshot_record` or `label_record`.
 
 ## Design
 
