@@ -99,8 +99,7 @@ found 0 problems. Peak RSS stayed near 200 MB.
 
 ## Next steps (as of 2026-11-27)
 
-0.3.0 is released (both crates, tag `v0.3.0`). Paused until the week of
-2026-11-30.
+0.4.0 is released (both crates, tag `v0.4.0`, 2026-12-03).
 
 - **Update 2026-12-01: combining repositories is dropped.** The real need
   is labelled datasets in plain folders on several machines, overlapping,
@@ -115,9 +114,11 @@ found 0 problems. Peak RSS stayed near 200 MB.
   folder-pattern labels at ingest, `wmk label`, label records so relabels
   survive `recover`, and an export that writes one copy of each image in
   a class folder plus `labels.csv`. Format version 3. Merged 2026-12-02
-  (#13); release 0.4.0 pending (the version bump comes with the release).
-  Done 2026-12-02: each lost record in `recover --json` has a typed
-  `kind` (`snapshot_record` or `label_record`). Open items:
+  (#13), with a typed `kind` (`snapshot_record` or `label_record`) on
+  each lost record in `recover --json` (#14). **Released in 0.4.0 on
+  2026-12-03** (both crates, tag `v0.4.0`, GitHub release with notes).
+  Next: a real labelled ingest and export on the test server, to try the
+  `labels.csv` sidecar layout. Open items:
   - The test `ingest::budget::tests::first_come_first_served` failed once
     (a race after `drop(big)`); flaky, not yet fixed.
   - Non-UTF-8 names in `labels.csv` are display-escaped, while the
